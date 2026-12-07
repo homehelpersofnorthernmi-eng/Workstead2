@@ -62,7 +62,6 @@ def provision_account(business_id, origin):
             db.execute('INSERT INTO stripe_connection VALUES(1,?)', (account_id,))
     link = sdk.v2.core.account_links.create({
         'account': account_id, 'use_case': {'type': 'account_onboarding', 'account_onboarding': {
-            'configurations': ['merchant'],
             'refresh_url': origin + '/stripe/onboarding',
             'return_url': origin + '/stripe/onboarding',
         }},
