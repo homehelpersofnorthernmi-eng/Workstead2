@@ -60,22 +60,6 @@ BEGIN UPDATE documents SET delivery_version=delivery_version+1 WHERE id=NEW.docu
 CREATE TABLE IF NOT EXISTS saves (
     draft_id TEXT PRIMARY KEY, document_id TEXT NOT NULL REFERENCES documents
 );
-CREATE TRIGGER IF NOT EXISTS payment_insert_balance
-BEFORE INSERT ON payments
-WHEN NEW.amount <= 0 OR NOT EXISTS (
-    SELECT 1 FROM documents WHERE id=NEW.document_id AND kind='invoice'
-      AND NEW.amount <= json_extract(data,'$.total') -
-          COALESCE((SELECT sum(amount) FROM payments WHERE document_id=NEW.document_id),0)
-)
-BEGIN SELECT RAISE(ABORT,'Payment exceeds the available balance'); END;
-CREATE TRIGGER IF NOT EXISTS payment_update_balance
-BEFORE UPDATE ON payments
-WHEN NEW.document_id IS NOT OLD.document_id OR NEW.created_at IS NOT OLD.created_at OR NOT EXISTS (
-    SELECT 1 FROM documents WHERE id=OLD.document_id AND kind='invoice'
-      AND NEW.amount <= json_extract(data,'$.total') -
-          COALESCE((SELECT sum(amount) FROM payments WHERE document_id=OLD.document_id AND id<>OLD.id),0)
-)
-BEGIN SELECT RAISE(ABORT,'Payment correction exceeds the available balance'); END;
 CREATE TRIGGER IF NOT EXISTS approved_conversion
 BEFORE INSERT ON documents
 WHEN NEW.source_id IS NOT NULL AND NOT EXISTS (
@@ -109,3 +93,43 @@ CREATE TABLE IF NOT EXISTS stripe_payment_links (
     token_hash TEXT PRIMARY KEY REFERENCES delivery_links ON DELETE CASCADE,
     revision INTEGER NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS stripe_payment_adjustments (
+    payment_id TEXT PRIMARY KEY REFERENCES payments,
+    refunded INTEGER NOT NULL CHECK (refunded>=0),
+    dispute_lost INTEGER NOT NULL CHECK (dispute_lost>=0),
+    dispute_status TEXT NOT NULL,
+    refund_pending INTEGER NOT NULL CHECK (refund_pending>=0)
+);
+CREATE VIEW IF NOT EXISTS payment_credits AS
+SELECT payments.*,
+       max(0, amount - coalesce(refunded,0) - coalesce(dispute_lost,0)) AS credited,
+       coalesce(refunded,0) AS refunded,
+       coalesce(dispute_lost,0) AS dispute_lost,
+       coalesce(dispute_status,'') AS dispute_status,
+       coalesce(refund_pending,0) AS refund_pending
+FROM payments LEFT JOIN stripe_payment_adjustments ON payment_id=payments.id;
+
+BEGIN IMMEDIATE;
+DROP TRIGGER IF EXISTS payment_insert_balance;
+DROP TRIGGER IF EXISTS payment_update_balance;
+CREATE TRIGGER payment_insert_balance
+BEFORE INSERT ON payments
+WHEN NEW.amount <= 0 OR NOT EXISTS (
+    SELECT 1 FROM documents WHERE id=NEW.document_id AND kind='invoice'
+      AND (NEW.amount <= json_extract(data,'$.total') -
+          COALESCE((SELECT sum(credited) FROM payment_credits WHERE document_id=NEW.document_id),0)
+        OR EXISTS (SELECT 1 FROM stripe_attempts WHERE id=NEW.id
+          AND document_id=NEW.document_id AND amount=NEW.amount AND state='pending'))
+)
+BEGIN SELECT RAISE(ABORT,'Payment exceeds the available balance'); END;
+CREATE TRIGGER payment_update_balance
+BEFORE UPDATE ON payments
+WHEN NEW.document_id IS NOT OLD.document_id OR NEW.created_at IS NOT OLD.created_at OR
+    EXISTS (SELECT 1 FROM stripe_attempts WHERE id=OLD.id AND state='paid') OR NOT EXISTS (
+    SELECT 1 FROM documents WHERE id=OLD.document_id AND kind='invoice'
+      AND NEW.amount <= max(OLD.amount, json_extract(data,'$.total') -
+          COALESCE((SELECT sum(credited) FROM payment_credits WHERE document_id=OLD.document_id AND id<>OLD.id),0))
+)
+BEGIN SELECT RAISE(ABORT,'Payment correction exceeds the available balance or the payment is managed by Stripe'); END;
+COMMIT;

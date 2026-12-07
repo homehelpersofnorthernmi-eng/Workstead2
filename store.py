@@ -150,7 +150,7 @@ def customer_save(db, identifier, body):
 
 def payments(db, identifier):
     return [dict(row) for row in db.execute(
-        'SELECT * FROM payments WHERE document_id=? ORDER BY created_at', (identifier,))]
+        'SELECT * FROM payment_credits WHERE document_id=? ORDER BY created_at', (identifier,))]
 
 
 def document(db, identifier):
@@ -162,15 +162,23 @@ def document(db, identifier):
         "SELECT id FROM stripe_attempts WHERE document_id=? AND state='paid'", (identifier,))}
     for payment in doc['payments']:
         payment['stripe'] = payment['id'] in stripe_ids
-    doc['received'] = sum(p['amount'] for p in doc['payments'])
-    doc['balance'] = doc['data']['total'] - doc['received']
+    doc['received'] = sum(p['credited'] for p in doc['payments'])
+    remaining = doc['data']['total'] - doc['received']
+    doc['balance'] = max(0, remaining)
+    doc['overpaid'] = max(0, -remaining)
+    doc['payment_under_review'] = any(p['dispute_status'] == 'Dispute open' or p['refund_pending']
+                                      for p in doc['payments'])
     doc['editable'] = editable(doc) and not doc['checkout_pending']
     linked = db.execute('SELECT id FROM documents WHERE source_id=?', (identifier,)).fetchone()
     doc['invoice_id'] = linked['id'] if linked else None
     if doc['kind'] == 'estimate':
         doc['status'] = 'Approved' if doc['approved_at'] else ('Sent' if doc['sent_at'] else 'Pending')
     else:
-        doc['status'] = ('Paid' if doc['balance'] == 0 else 'Partially paid' if doc['received']
+        doc['status'] = ('Payment disputed' if any(p['dispute_status'] == 'Dispute open' for p in doc['payments'])
+                         else 'Refund pending' if any(p['refund_pending'] for p in doc['payments'])
+                         else 'Paid' if doc['balance'] == 0 else 'Partially paid' if doc['received']
+                         else 'Payment reversed' if any(p['dispute_lost'] for p in doc['payments'])
+                         else 'Refunded' if any(p['refunded'] for p in doc['payments'])
                          else 'Sent' if doc['sent_at'] else 'Unpaid')
     return doc
 
@@ -355,12 +363,17 @@ def payment_save(db, identifier, body, payment_id=None):
             raise Problem('This payment changed. Reopen the invoice to retry.', 409)
     if doc['checkout_pending']:
         raise Problem('A Stripe checkout is pending. Wait for it to complete or expire before changing payments.', 409)
+    if doc['payment_under_review']:
+        raise Problem('A Stripe refund or dispute is pending. Wait for it to close before changing payments.', 409)
     if previous and previous['stripe']:
         raise Problem('Stripe payments must be managed in the connected Stripe Dashboard.', 409)
     amount, method = cents(body.get('amount')), body.get('method')
     if method not in METHODS:
         raise Problem('Choose a payment method.')
-    if amount > doc['balance'] + (previous['amount'] if previous else 0) or (not previous and not amount):
+    maximum = max(0, doc['balance'] - doc['overpaid'])
+    if previous:
+        maximum = max(previous['amount'], maximum + previous['amount'])
+    if amount > maximum or (not previous and not amount):
         raise Problem('Enter a payment within the remaining balance.')
     if previous:
         db.execute('INSERT INTO corrections VALUES (?,?,?,?,?)', (payment_id, previous['version'], now(),

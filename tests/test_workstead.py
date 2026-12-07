@@ -306,10 +306,11 @@ class WorksteadTests(unittest.TestCase):
                        'payment_status': 'paid', 'mode': 'payment', 'currency': 'usd',
                        'amount_total': 10000, 'payment_intent': 'pi_fixture', 'metadata': params['metadata']}
 
-            def send_event(account=account_id, signed=True, livemode=False, status='paid'):
+            def send_event(account=account_id, signed=True, livemode=False, status='paid',
+                           event_type='checkout.session.completed', payload_object=None):
                 event = {'id': 'evt_fixture', 'object': 'event', 'livemode': livemode,
-                         'account': account, 'type': 'checkout.session.completed',
-                         'data': {'object': dict(session, payment_status=status)}}
+                         'account': account, 'type': event_type,
+                         'data': {'object': payload_object or dict(session, payment_status=status)}}
                 payload = json.dumps(event)
                 timestamp = int(time.time())
                 signature = hmac.new(secret.encode(), f'{timestamp}.{payload}'.encode(), hashlib.sha256).hexdigest()
@@ -332,6 +333,61 @@ class WorksteadTests(unittest.TestCase):
             self.assertEqual(self.client.request('/documents/' + invoice['id'] + '/payments/' + payment['id'],
                                                  dict(version=1, amount='0', method='Cash'))[0], 409)
             self.assertTrue(self.document(invoice, '/pdf').startswith(b'%PDF-'))
+            with store.business_db(self.tenant, write=True) as db:
+                with self.assertRaises(sqlite3.IntegrityError):
+                    db.execute('UPDATE documents SET data=data WHERE id=?', (invoice['id'],))
+                with self.assertRaises(sqlite3.IntegrityError):
+                    db.execute('UPDATE payments SET amount=0 WHERE id=?', (payment['id'],))
+
+            adjustment = {'payment_intent': 'pi_fixture'}
+            refund = stripe.StripeObject.construct_from(
+                {'status': 'pending', 'amount': 2500, 'currency': 'usd'}, None)
+            sdk.v1.refunds.list.side_effect = stripe.APIConnectionError('Test first-delivery failure')
+            self.assertEqual(send_event(event_type='refund.created', payload_object=adjustment), 503)
+            self.assertEqual(self.document(invoice)['balance'], 0)
+            sdk.v1.refunds.list.side_effect = None
+            sdk.v1.refunds.list.return_value.auto_paging_iter.return_value = [refund]
+            self.assertEqual(send_event(event_type='refund.created', payload_object=adjustment), 200)
+            self.assertEqual(self.document(invoice)['status'], 'Refund pending')
+            refund.status = 'succeeded'
+            self.assertEqual(send_event(event_type='refund.updated', payload_object=adjustment), 200)
+            refunded = self.document(invoice)
+            self.assertEqual(refunded['balance'], 2500)
+            self.assertEqual(refunded['received'], 10000)
+            self.assertEqual(send_event(event_type='refund.created', payload_object=adjustment), 200)
+            self.assertEqual(self.document(invoice)['delivery_version'], refunded['delivery_version'])
+
+            dispute = stripe.StripeObject.construct_from(
+                {'status': 'needs_response', 'amount': 7500, 'currency': 'usd', 'livemode': False}, None)
+            sdk.v1.disputes.list.return_value.auto_paging_iter.return_value = [dispute]
+            self.assertEqual(send_event(event_type='charge.dispute.created', payload_object=adjustment), 200)
+            self.assertEqual(self.document(invoice)['status'], 'Payment disputed')
+            dispute.status = 'lost'
+            self.assertEqual(send_event(event_type='charge.dispute.closed', payload_object=adjustment), 200)
+            lost = self.document(invoice)
+            self.assertEqual(lost['balance'], 10000)
+            self.assertFalse(lost['editable'])
+            dispute.status = 'won'
+            self.assertEqual(send_event(event_type='charge.dispute.updated', payload_object=adjustment), 200)
+            self.assertEqual(self.document(invoice)['balance'], 2500)
+            self.assertEqual(next(p['amount'] for p in self.document(invoice)['payments'] if p['stripe']), 10000)
+            self.assertEqual(len(self.document(invoice)['payments']), 2)
+            self.assertEqual(self.document(invoice, '/payments', dict(id=uid(), amount='25', method='Cash'))['balance'], 0)
+
+            for index, event_type in enumerate(('checkout.session.expired', 'checkout.session.async_payment_failed')):
+                unpaid = self.save(self.fill(self.draft()))
+                link = self.document(unpaid, '/payment-link', dict(delivery_version=unpaid['delivery_version']))
+                session_id = f'cs_test_cancel_{index}'
+                sdk.v1.checkout.sessions.create.return_value.id = session_id
+                stripe_payments.checkout(self.tenant, unpaid['id'], unpaid['revision'], link['pay_url'])
+                metadata = sdk.v1.checkout.sessions.create.call_args.args[0]['metadata']
+                cancelled = dict(session, id=session_id, payment_status='unpaid', metadata=metadata)
+                self.assertEqual(send_event(event_type=event_type, payload_object=cancelled), 200)
+                self.assertEqual(send_event(event_type=event_type, payload_object=cancelled), 200)
+                current = self.document(unpaid)
+                self.assertFalse(current['checkout_pending'])
+                self.assertEqual(current['payments'], [])
+                self.assertTrue(current['editable'])
 
     def test_invalid_financial_values(self):
         for price, quantity in [('-1','1'), ('1.001','1'), ('1','0'), ('1','Infinity'), ('0','1'), ('1','-1')]:

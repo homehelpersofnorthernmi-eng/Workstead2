@@ -514,6 +514,15 @@ async function draftForm(draft, record, suggestions) {
   if (draft.dirty) changed();
 }
 
+function paymentAdjustments(payment) {
+  return [
+    payment.refunded && `Refunded ${money(payment.refunded)}`,
+    payment.refund_pending && `Refund pending ${money(payment.refund_pending)}`,
+    payment.dispute_status && (payment.dispute_lost
+      ? `${payment.dispute_status} ${money(payment.dispute_lost)}` : payment.dispute_status)
+  ].filter(Boolean);
+}
+
 function paper(doc) {
   const b = doc.snapshot.business;
   const d = doc.data;
@@ -531,10 +540,13 @@ function paper(doc) {
     <dl><div class="row"><dt>Total</dt><dd><strong>${money(d.total)}</strong></dd></div>
     ${doc.kind === 'invoice' ? `<div class="row"><dt>Payments received</dt><dd>${money(doc.received)}</dd></div>
       ${(doc.payments || []).map(payment => `<div class="row">
-        <dt>${html(payment.method)} · ${date(payment.created_at)}</dt><dd>${money(payment.amount)}</dd>
+        <dt>${html(payment.method)} · ${date(payment.created_at)}
+          ${paymentAdjustments(payment).map(detail => `<br><small>${html(detail)}</small>`).join('')}</dt>
+        <dd>${money(payment.amount)}</dd>
       </div>`).join('')}
-      <div class="row"><dt>Balance due</dt><dd><strong>${money(doc.balance)}</strong></dd></div>` : ''}</dl>
-    ${doc.kind === 'invoice' && doc.balance === 0 ? '<p class="paid-in-full"><strong>PAID IN FULL</strong></p>' : ''}
+      <div class="row"><dt>Balance due</dt><dd><strong>${money(doc.balance)}</strong></dd></div>
+      ${doc.overpaid ? `<div class="row"><dt>Overpayment</dt><dd>${money(doc.overpaid)}</dd></div>` : ''}` : ''}</dl>
+    ${doc.kind === 'invoice' && doc.balance === 0 && !doc.payment_under_review ? '<p class="paid-in-full"><strong>PAID IN FULL</strong></p>' : ''}
     ${d.notes ? `<div><strong>Notes</strong><p class="preline">${html(d.notes)}</p></div>` : ''}
     <p class="thanks">Thank you for your business.</p></article>`;
 }
@@ -580,7 +592,7 @@ function documentView(doc) {
       ${!invoice && !doc.approved_at ? button('Mark approved','id="approve"') : ''}
       ${!invoice && doc.approved_at && !doc.invoice_id ? button('Convert to invoice','id="convert"') : ''}
       ${doc.invoice_id ? link(docURL(doc.invoice_id),'View invoice','button secondary') : ''}
-      ${invoice && doc.balance > 0 && !doc.checkout_pending ? link(url + '/payment','Record payment','button') : ''}
+      ${invoice && doc.balance > 0 && !doc.checkout_pending && !doc.payment_under_review ? link(url + '/payment','Record payment','button') : ''}
       ${doc.online_payment_available ? button('Payment link','id="online-payment-link"') : ''}
       ${sharePaymentInvoice ? pdfControls(doc) : ''}
     </div>
@@ -590,7 +602,8 @@ function documentView(doc) {
     ${invoice && doc.payments.length ? `<section class="history stack"><h2>Payments</h2>${doc.payments.map(p =>
       `<div class="card"><div class="row"><strong>${html(p.method)}</strong><strong>${money(p.amount)}</strong></div>
       <small>${date(p.created_at)}${p.version > 1 ? ' · Corrected' : ''}</small><br>
-      ${!p.stripe && !doc.checkout_pending ? link(url + '/payment/' + p.id,'Correct payment') : ''}</div>`).join('')}</section>` : ''}`);
+      ${paymentAdjustments(p).map(detail => `<small>${html(detail)}</small><br>`).join('')}
+      ${!p.stripe && !doc.checkout_pending && !doc.payment_under_review ? link(url + '/payment/' + p.id,'Correct payment') : ''}</div>`).join('')}</section>` : ''}`);
   if (sharePaymentInvoice) bindPDFShare(doc);
   const paymentLink = screen.querySelector('#online-payment-link');
   if (paymentLink) paymentLink.onclick = () => action(async () => {
@@ -747,7 +760,7 @@ function send(doc, customer) {
 
 function paymentForm(doc, paymentID) {
   const payment = doc.payments.find(p => p.id === paymentID);
-  if (doc.checkout_pending || payment?.stripe || doc.kind !== 'invoice' || (paymentID && !payment) || (!payment && !doc.balance))
+  if (doc.checkout_pending || doc.payment_under_review || payment?.stripe || doc.kind !== 'invoice' || (paymentID && !payment) || (!payment && !doc.balance))
     throw new Error('This payment action is unavailable.');
   const id = crypto.randomUUID();
   setPage(`<h1>${payment ? 'Correct payment' : 'Record payment'}</h1>

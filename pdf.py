@@ -57,13 +57,21 @@ def make_pdf(doc):
     totals = [['Total', money(data['total'])]]
     if doc['kind'] == 'invoice':
         totals.append(['Payments received', money(doc['received'])])
-        totals.extend([
-            f"{payment['method']} · {format_date(payment['created_at'])}", money(payment['amount'])
-        ] for payment in doc.get('payments', ()))
+        for payment in doc.get('payments', ()):
+            totals.append([f"{payment['method']} · {format_date(payment['created_at'])}", money(payment['amount'])])
+            if payment.get('refunded'):
+                totals.append(['Refunded', money(payment['refunded'])])
+            if payment.get('refund_pending'):
+                totals.append(['Refund pending', money(payment['refund_pending'])])
+            if payment.get('dispute_status'):
+                lost = payment.get('dispute_lost')
+                totals.append([payment['dispute_status'], money(lost) if lost else ''])
         totals.append(['Balance due', money(doc['balance'])])
+        if doc.get('overpaid'):
+            totals.append(['Overpayment', money(doc['overpaid'])])
     story.extend([Spacer(1, 8), Table(totals, colWidths=[144, 100], hAlign='RIGHT',
                                      style=[('ALIGN', (1, 0), (1, -1), 'RIGHT')])])
-    if doc['kind'] == 'invoice' and doc['balance'] == 0:
+    if doc['kind'] == 'invoice' and doc['balance'] == 0 and not doc.get('payment_under_review'):
         story.append(paragraph('PAID IN FULL', 'Heading3'))
     if data['notes']:
         story.extend([paragraph('Notes', 'Heading3'), paragraph(data['notes'])])

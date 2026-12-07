@@ -10,8 +10,11 @@ import store
 from domain import Problem
 
 API_VERSION = '2026-11-18.endive'
-EVENTS = ('checkout.session.completed', 'checkout.session.async_payment_succeeded',
-          'checkout.session.async_payment_failed', 'checkout.session.expired')
+CHECKOUT_EVENTS = ('checkout.session.completed', 'checkout.session.async_payment_succeeded',
+                   'checkout.session.async_payment_failed', 'checkout.session.expired')
+ADJUSTMENT_EVENTS = ('refund.created', 'refund.updated', 'refund.failed', 'charge.refunded',
+                     'charge.dispute.created', 'charge.dispute.updated', 'charge.dispute.closed',
+                     'charge.dispute.funds_withdrawn', 'charge.dispute.funds_reinstated')
 
 
 def configuration():
@@ -85,6 +88,8 @@ def checkout(business_id, doc_id, revision, return_url):
 
     with store.business_db(business_id, write=True) as db:
         doc = store.document(db, doc_id)
+        if doc['payment_under_review']:
+            raise Problem('A Stripe refund or dispute is pending for this invoice.', 409)
         if doc['kind'] != 'invoice' or doc['revision'] != revision or doc['balance'] <= 0:
             raise Problem('This invoice changed or has no balance due.', 409)
         pending = db.execute("SELECT * FROM stripe_attempts WHERE document_id=? AND state='pending'",
@@ -141,6 +146,60 @@ def method_label(details):
             'customer_balance': 'Bank transfer', 'paypal': 'PayPal'}.get(kind, kind.replace('_', ' ').title())
 
 
+def reconcile_adjustments(db, attempt, sdk, kind):
+    """Read current state so duplicate and out-of-order events cannot regress a payment."""
+    options = {'stripe_account': attempt['account_id']}
+    filters = {'payment_intent': attempt['intent_id']}
+    saved = db.execute("""SELECT refunded,dispute_lost,dispute_status,refund_pending
+                          FROM stripe_payment_adjustments WHERE payment_id=?""", (attempt['id'],)).fetchone()
+    refunded, lost, dispute, pending = tuple(saved) if saved else (0, 0, '', 0)
+    if kind == 'refund':
+        refunds = [item.to_dict() for item in sdk.v1.refunds.list(filters, options=options).auto_paging_iter()]
+        if any(item['currency'] != 'usd' for item in refunds):
+            raise Problem('Stripe refund does not match this USD payment.', 409)
+        refunded = sum(item['amount'] for item in refunds if item['status'] == 'succeeded')
+        pending = sum(item['amount'] for item in refunds if item['status'] in ('pending', 'requires_action'))
+    else:
+        disputes = [item.to_dict() for item in sdk.v1.disputes.list(filters, options=options).auto_paging_iter()]
+        if any(item['livemode'] is not False or item['currency'] != 'usd' for item in disputes):
+            raise Problem('Stripe dispute does not match this sandbox payment.', 409)
+        lost = sum(item['amount'] for item in disputes if item['status'] == 'lost')
+        statuses = {item['status'] for item in disputes}
+        dispute = ('Dispute open' if statuses.intersection({'needs_response', 'under_review', 'warning_needs_response',
+                                                            'warning_under_review'})
+                   else 'Dispute lost' if lost else 'Dispute won' if 'won' in statuses
+                   else 'Dispute closed' if statuses else '')
+    values = min(refunded, attempt['amount']), min(lost, attempt['amount']), dispute, pending
+    if values == (tuple(saved) if saved else (0, 0, '', 0)):
+        return
+    db.execute("""INSERT INTO stripe_payment_adjustments VALUES (?,?,?,?,?)
+                  ON CONFLICT(payment_id) DO UPDATE SET refunded=excluded.refunded,
+                  dispute_lost=excluded.dispute_lost, dispute_status=excluded.dispute_status,
+                  refund_pending=excluded.refund_pending""", (attempt['id'], *values))
+    db.execute('UPDATE documents SET delivery_version=delivery_version+1 WHERE id=?', (attempt['document_id'],))
+
+
+def adjustment_webhook(event):
+    account = event.get('account')
+    intent = event['data']['object'].get('payment_intent')
+    if not account or not intent:
+        return
+    with store.auth_db() as db:
+        businesses = [row[0] for row in db.execute('SELECT DISTINCT business_id FROM users')]
+    for business_id in businesses:
+        with store.business_db(business_id) as db:
+            if connected_account(db) != account:
+                continue
+            attempt = db.execute("SELECT * FROM stripe_attempts WHERE intent_id=? AND state='paid' AND account_id=?",
+                                 (intent, account)).fetchone()
+        if attempt:
+            # Serialize reconciliation against overlapping webhook deliveries.
+            with store.business_db(business_id, write=True) as db:
+                kind = 'dispute' if event['type'].startswith('charge.dispute.') else 'refund'
+                reconcile_adjustments(db, attempt, client(), kind)
+            return
+
+
 def webhook(raw, signature):
     _, secret = configuration()
     if not secret:
@@ -151,7 +210,9 @@ def webhook(raw, signature):
         raise Problem('Invalid Stripe webhook signature.', 400)
     if event.get('livemode') is not False:
         raise Problem('Live Stripe events are disabled.', 400)
-    if event['type'] not in EVENTS:
+    if event['type'] in ADJUSTMENT_EVENTS:
+        return adjustment_webhook(event)
+    if event['type'] not in CHECKOUT_EVENTS:
         return
     session = event['data']['object']
     metadata = session.get('metadata') or {}
@@ -190,9 +251,14 @@ def webhook(raw, signature):
         if row['state'] == 'paid':
             return
         doc = store.document(db, row['document_id'])
-        if row['state'] != 'pending' or doc['balance'] != row['amount']:
+        if row['state'] != 'pending':
             raise Problem('Stripe payment needs balance reconciliation.', 409)
         db.execute('INSERT INTO payments(id,document_id,created_at,amount,method) VALUES (?,?,?,?,?)',
                    (attempt_id, doc['id'], created, row['amount'], method_label(charge.payment_method_details.to_dict())))
         db.execute("UPDATE stripe_attempts SET state='paid',session_id=?,intent_id=? WHERE id=?",
                    (session['id'], intent.id, attempt_id))
+        charge_data = charge.to_dict()
+        if charge_data.get('amount_refunded'):
+            reconcile_adjustments(db, dict(row, intent_id=intent.id), client(), 'refund')
+        if charge_data.get('disputed'):
+            reconcile_adjustments(db, dict(row, intent_id=intent.id), client(), 'dispute')

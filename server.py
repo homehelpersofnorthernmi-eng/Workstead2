@@ -211,11 +211,12 @@ class Handler(BaseHTTPRequestHandler):
         pdf_path = escape(route.removesuffix('/pay'))
         balance = money(doc['balance'])
         returned = parse_qs(urlsplit(self.path).query).get('checkout') == ['returned']
-        status = ('This invoice is paid.' if not doc['balance'] else
+        status = (escape(doc['status']) if doc['payment_under_review'] else
+                  'This invoice is paid.' if not doc['balance'] else
                   'Stripe is confirming your payment. Refresh this page to check the balance.' if returned else
                   f'Balance due {balance}')
         form = ('<form method="post"><button>Open Stripe Checkout</button></form>'
-                if doc['balance'] and not returned else '')
+                if doc['balance'] and not returned and not doc['payment_under_review'] else '')
         page = f"""<!doctype html><html lang="en"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Workstead invoice</title><link rel="stylesheet" href="/style.css">
@@ -229,7 +230,7 @@ class Handler(BaseHTTPRequestHandler):
     def create_delivery_link(self, db, business_id, identifier, body, payment_only=False):
         doc = store.document(db, identifier)
         can_pay = (PUBLIC_ORIGIN and stripe_payments.ready() and stripe_payments.connected_account(db)
-                   and doc['kind'] == 'invoice' and doc['balance'] > 0)
+                   and doc['kind'] == 'invoice' and doc['balance'] > 0 and not doc['payment_under_review'])
         if (doc['delivery_version'] != body.get('delivery_version') or
                 (payment_only and not can_pay) or
                 (not payment_only and (doc['sent_at'] or doc['payment_ever']))):
@@ -331,7 +332,7 @@ class Handler(BaseHTTPRequestHandler):
                 doc = store.document(db, store.key(identifier))
                 doc['online_payment_available'] = bool(
                     PUBLIC_ORIGIN and stripe_payments.ready() and stripe_payments.connected_account(db)
-                    and doc['kind'] == 'invoice' and doc['balance'] > 0)
+                    and doc['kind'] == 'invoice' and doc['balance'] > 0 and not doc['payment_under_review'])
                 return doc
             case ['documents', identifier, 'pdf'] if not write:
                 doc = store.document(db, store.key(identifier))
