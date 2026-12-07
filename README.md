@@ -57,3 +57,31 @@ Workstead uses hosted Stripe Checkout and Connect direct charges. Each connected
 Checkout reserves the outstanding balance while Stripe can still collect it. Manual amounts and invoice edits are available again if the attempt expires or fails, subject to the original invoice rules. Checkout retries reuse the same session. Because Stripe payouts and refunds are external, Stripe payment rows cannot be edited through the manual payment-correction form. Issue refunds or manage disputes in Stripe. Verified webhooks update the invoice and its newly generated PDFs. A successful refund or lost dispute reduces the amount credited, and a won dispute retains or restores the payment credit. Workstead pauses collection during pending refunds or open disputes. It preserves the original payment, previously delivered PDFs, and the invoice lock. Check Stripe event deliveries for failures and retry once permissions or connectivity are restored.
 
 Automated tests use the real Stripe signature verifier and fixture responses for the outbound Stripe API. They do not charge a Stripe account.
+
+## Backups and restore
+
+Stop the Workstead service before taking a backup or restoring so that the account registry and its tenant databases are copied from a consistent, quiescent state. Use an existing private parent directory and a new output path:
+
+```sh
+python backups.py backup /srv/workstead/data /srv/workstead-backups/copy-001
+python backups.py restore /srv/workstead-backups/copy-001 /srv/workstead/restored-data
+```
+
+The commands use SQLite's backup API, verify database and foreign-key integrity, and refuse to overwrite an existing destination. A restore clears sessions. A backup contains customer information and signed-link snapshots. Encrypt it at rest, restrict access, and test restoring it before deployment. Store Stripe keys and webhook signing secrets in the host's secret store separately. After restoring a payment-enabled database, reconcile it against Stripe and replay missing events before accepting new payments for affected invoices.
+
+To respond to a potentially exposed account or link, the host operator can run:
+
+```sh
+python server.py revoke-sessions USER_EMAIL
+python server.py revoke-document-links BUSINESS_ID DOCUMENT_ID
+```
+
+The link command invalidates future use of the document's existing Workstead URLs. Previously downloaded PDFs and Stripe Checkout sessions already opened are outside its scope.
+
+## Production deployment checks
+
+- Use a maintained host and a TLS reverse proxy. Bind the Python origin to loopback or a private network accessible only from that proxy. Keep `WORKSTEAD_INSECURE_HTTP` unset. Set client-aware proxy rate limits, request-size and timeout limits, and redact all `/shared/` paths from access logs. Restrict operator and backup access to least privilege.
+- Use a durable local volume for `WORKSTEAD_DATA` and a dedicated unprivileged service account. Protect the database and backup directories from other users. Run one Workstead process for a data directory. Use encrypted storage and scheduled, separately stored backups. The Codex preview is a private test environment.
+- Configure a customer-reachable HTTPS origin for document links. Configure a dedicated Stripe Connect webhook signing secret on that deployment and monitor delivery failures. Stripe's sandbox restriction is currently enforced in code. Production payment activation needs a separate review and explicit approval.
+- Verify certificate renewal, service restart, disk capacity, rate limiting, log redaction, backup rotation, and restore on the actual host before launch. Review account access, incident response, and any applicable requirements for the customer data you plan to store.
+- Install the audited dependency versions in a fresh environment and rerun a vulnerability scan after dependency updates. Keep the OS and Python runtime supported and patched.

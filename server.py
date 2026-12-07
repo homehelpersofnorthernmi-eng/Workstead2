@@ -11,6 +11,7 @@ import sqlite3
 import threading
 import time
 import warnings
+from collections import OrderedDict
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
@@ -32,16 +33,18 @@ DELIVERY_LINK_LIFETIME = 30 * 24 * 3600
 PUBLIC_ORIGIN = os.getenv('WORKSTEAD_DOCUMENT_ORIGIN', '').rstrip('/')
 if PUBLIC_ORIGIN and not re.fullmatch(r'https://[A-Za-z0-9.-]+(?::[0-9]+)?', PUBLIC_ORIGIN):
     raise ValueError('WORKSTEAD_DOCUMENT_ORIGIN must be an HTTPS origin without a path.')
-ATTEMPTS = {}
+ATTEMPTS = OrderedDict()
 ATTEMPT_LOCK = threading.Lock()
+PASSWORD_SLOTS = threading.BoundedSemaphore(4)
+LOGO_MAX_PIXELS = 12_000_000
+LOGO_MAX_BYTES = 1_000_000
 
 
 def check_rate(ip, email):
     timestamp = time.monotonic()
     with ATTEMPT_LOCK:
-        for key, (start, _) in list(ATTEMPTS.items()):
-            if timestamp - start >= 600:
-                ATTEMPTS.pop(key)
+        while ATTEMPTS and timestamp - next(iter(ATTEMPTS.values()))[0] >= 600:
+            ATTEMPTS.popitem(last=False)
         keys = [(('ip', ip), 30), (('account', email), 10)]
         for key, limit in keys:
             start, count = ATTEMPTS.get(key, (timestamp, 0))
@@ -50,6 +53,8 @@ def check_rate(ip, email):
         for key, _ in keys:
             start, count = ATTEMPTS.get(key, (timestamp, 0))
             ATTEMPTS[key] = start, count + 1
+        while len(ATTEMPTS) > 4096:
+            ATTEMPTS.popitem(last=False)
 
 
 def update_settings(db, body):
@@ -64,24 +69,36 @@ def update_settings(db, body):
             if not match:
                 raise ValueError()
             raw = base64.b64decode(match[2], validate=True)
+            if len(raw) > LOGO_MAX_BYTES:
+                raise ValueError()
+            image_format = match[1].upper()
             with warnings.catch_warnings():
                 warnings.simplefilter('error', Image.DecompressionBombWarning)
-                with Image.open(BytesIO(raw)) as img:
-                    if img.width * img.height > 12000000 or img.format.lower() != match[1]:
+                with Image.open(BytesIO(raw), formats=[image_format]) as img:
+                    if img.width * img.height > LOGO_MAX_PIXELS or getattr(img, 'n_frames', 1) != 1:
                         raise ValueError()
+                    img.verify()
+                with Image.open(BytesIO(raw), formats=[image_format]) as img:
                     img.load()
-        except (ValueError, OSError, Image.DecompressionBombWarning, Image.DecompressionBombError):
-            raise Problem('Upload an original PNG, JPEG or WebP under 1 MB and 12 megapixels.')
+        except (ValueError, OSError, SyntaxError, Image.DecompressionBombWarning, Image.DecompressionBombError):
+            raise Problem('Upload a single-frame PNG, JPEG or WebP under 1 MB and 12 megapixels.')
     db.execute('UPDATE business SET data=? WHERE id=1', (store.encode(data),))
     return data
 
 
 class Handler(BaseHTTPRequestHandler):
+    timeout = 15
+    server_version = 'Workstead'
+    sys_version = ''
+
     def log_request(self, code='-', size='-'):
         path = urlsplit(self.path).path
         if path.startswith('/shared/'):
             path = '/shared/[redacted]'
         logging.info('%s %s %s', self.command, path, code)
+
+    def log_error(self, format, *args):
+        logging.warning('HTTP request rejected by the listener')
 
     def respond(self, status, raw, content_type, extra=()):
         self.send_response(status)
@@ -106,14 +123,26 @@ class Handler(BaseHTTPRequestHandler):
     def result(self, data, status=200, extra=()):
         self.respond(status, store.encode(data).encode(), 'application/json; charset=utf-8', extra)
 
-    def json_body(self):
-        if self.headers.get_content_type() != 'application/json' or self.headers.get('X-Workstead-Request') != '1':
-            raise Problem('Invalid request origin or content type.', 403)
-        length = int(self.headers.get('Content-Length', 0))
+    def request_body(self):
+        lengths = self.headers.get_all('Content-Length', [])
+        if (self.headers.get('Transfer-Encoding') or len(lengths) != 1
+                or not re.fullmatch(r'[0-9]{1,8}', lengths[0])):
+            raise Problem('Invalid request framing.', 400)
+        length = int(lengths[0])
         if not 0 < length <= 2_000_000:
             raise Problem('Invalid request size.', 413)
+        raw = self.rfile.read(length)
+        if len(raw) != length:
+            raise Problem('Incomplete request.', 400)
+        return raw
+
+    def json_body(self):
+        if (self.headers.get_content_type() != 'application/json'
+                or self.headers.get('X-Workstead-Request') != '1'
+                or self.headers.get('Sec-Fetch-Site') not in (None, 'same-origin', 'none')):
+            raise Problem('Invalid request origin or content type.', 403)
         try:
-            data = json.loads(self.rfile.read(length))
+            data = json.loads(self.request_body())
         except (ValueError, UnicodeError):
             raise Problem('Invalid JSON.')
         if not isinstance(data, dict):
@@ -122,12 +151,17 @@ class Handler(BaseHTTPRequestHandler):
 
     def session_cookie(self):
         try:
-            return SimpleCookie(self.headers.get('Cookie', ''))['workstead'].value
+            token = SimpleCookie(self.headers.get('Cookie', ''))[self.session_cookie_name()].value
+            return token if re.fullmatch(r'[A-Za-z0-9_-]{43}', token) else ''
         except (CookieError, KeyError):
             return ''
 
+    @staticmethod
+    def session_cookie_name():
+        return '__Host-workstead' if SECURE else 'workstead'
+
     def cookie(self, value, age):
-        return ('Set-Cookie', f'workstead={value}; Max-Age={age}; Path=/; HttpOnly; SameSite=Strict'
+        return ('Set-Cookie', f'{self.session_cookie_name()}={value}; Max-Age={age}; Path=/; HttpOnly; SameSite=Strict'
                 + ('; Secure' if SECURE else ''))
 
     def login(self, body):
@@ -138,7 +172,12 @@ class Handler(BaseHTTPRequestHandler):
         check_rate(self.client_address[0], email)
         with store.auth_db() as db:
             user = db.execute('SELECT * FROM users WHERE email=?', (email,)).fetchone()
-        candidate = store.password_hash(password, user['salt'] if user else bytes(16))
+        if not PASSWORD_SLOTS.acquire(blocking=False):
+            raise Problem('Sign-in is busy. Try again shortly.', 429)
+        try:
+            candidate = store.password_hash(password, user['salt'] if user else bytes(16))
+        finally:
+            PASSWORD_SLOTS.release()
         if not user or not hmac.compare_digest(candidate, user['password']):
             raise Problem('Invalid email or password.', 401)
         with ATTEMPT_LOCK:
@@ -206,6 +245,8 @@ class Handler(BaseHTTPRequestHandler):
         if doc['revision'] != link['revision']:
             raise Problem('This invoice changed. Ask the business for an updated link.', 409)
         if self.command == 'POST':
+            if self.headers.get('Sec-Fetch-Site') not in (None, 'same-origin', 'none'):
+                raise Problem('Open this payment link directly to start Checkout.', 403)
             location = stripe_payments.checkout(business_id, doc['id'], link['revision'], PUBLIC_ORIGIN + route)
             return self.respond(303, b'', 'text/plain', [('Location', location)])
         pdf_path = escape(route.removesuffix('/pay'))
@@ -251,10 +292,7 @@ class Handler(BaseHTTPRequestHandler):
     def dispatch(self):
         route = urlsplit(self.path).path
         if route == '/api/stripe/webhook' and self.command == 'POST':
-            length = int(self.headers.get('Content-Length', 0))
-            if not 0 < length <= 2_000_000:
-                raise Problem('Invalid Stripe webhook size.', 413)
-            stripe_payments.webhook(self.rfile.read(length), self.headers.get('Stripe-Signature', ''))
+            stripe_payments.webhook(self.request_body(), self.headers.get('Stripe-Signature', ''))
             return self.result({'received': True})
         if route.startswith('/shared/') and route.endswith('/pay'):
             return self.payment_page(route)
@@ -299,7 +337,9 @@ class Handler(BaseHTTPRequestHandler):
             case ['settings']:
                 return update_settings(db, body) if write else store.settings(db)
             case ['customers'] if not write:
-                return [store.unpack(row) for row in db.execute('SELECT * FROM customers')]
+                records = map(store.unpack, db.execute('SELECT id,data FROM customers'))
+                return [dict(id=record['id'], data={k: record['data'][k]
+                            for k in ('name', 'phone', 'address', 'properties')}) for record in records]
             case ['customers', identifier]:
                 identifier = store.key(identifier)
                 if write:
@@ -353,7 +393,7 @@ class Handler(BaseHTTPRequestHandler):
             self.dispatch()
         except Problem as error:
             self.result(dict(error=str(error), **error.details), error.status)
-        except (BrokenPipeError, ConnectionResetError):
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):
             return
         except StripeError as error:
             logging.warning('Stripe request failed (%s, HTTP %s)', type(error).__name__, error.http_status)
@@ -368,6 +408,28 @@ class Handler(BaseHTTPRequestHandler):
     do_GET = do_POST = handle_request
 
 
+class Server(ThreadingHTTPServer):
+    def __init__(self, address, handler):
+        super().__init__(address, handler)
+        self.connections = threading.BoundedSemaphore(64)
+
+    def process_request(self, request, client_address):
+        if not self.connections.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self.connections.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.connections.release()
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--host', default='127.0.0.1')
@@ -378,11 +440,24 @@ def main():
     add.add_argument('business_id')
     add.add_argument('email')
     commands.add_parser('stripe-onboard').add_argument('business_id')
+    commands.add_parser('revoke-sessions').add_argument('email')
+    revoke_links = commands.add_parser('revoke-document-links')
+    revoke_links.add_argument('business_id')
+    revoke_links.add_argument('document_id')
     args = parser.parse_args()
     os.umask(0o077)
     if args.command == 'stripe-onboard':
         identifier, url = stripe_payments.provision_account(store.key(args.business_id), PUBLIC_ORIGIN)
         print(f'Stripe sandbox account: {identifier}\nOnboarding URL: {url}')
+    elif args.command == 'revoke-sessions':
+        with store.auth_db(write=True) as db:
+            count = db.execute('DELETE FROM sessions WHERE email=?', (args.email.strip().lower(),)).rowcount
+        print(f'Revoked sessions: {count}')
+    elif args.command == 'revoke-document-links':
+        with store.business_db(args.business_id, write=True) as db:
+            count = db.execute('DELETE FROM delivery_links WHERE document_id=?',
+                               (store.key(args.document_id),)).rowcount
+        print(f'Revoked document links: {count}')
     elif args.command:
         password = getpass.getpass('Password: ')
         if password != getpass.getpass('Confirm password: '):
@@ -396,12 +471,13 @@ def main():
     else:
         stripe_payments.configuration()
         logging.basicConfig(level=logging.INFO)
+        logging.getLogger('stripe').setLevel(logging.WARNING)
         with store.auth_db(write=True, initialize=True) as db:
             businesses = [row[0] for row in db.execute('SELECT DISTINCT business_id FROM users')]
         for identifier in businesses:
             with store.business_db(identifier, write=True, initialize=True):
                 pass
-        ThreadingHTTPServer((args.host, args.port), Handler).serve_forever()
+        Server((args.host, args.port), Handler).serve_forever()
 
 
 if __name__ == '__main__':

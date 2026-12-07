@@ -28,6 +28,9 @@ async function api(path, body, options = {}) {
     ...options, method:'POST', headers:{'Content-Type':'application/json','X-Workstead-Request':'1'},
     body: JSON.stringify(body)
   });
+  if (!response.headers.get('Content-Type')?.includes('application/json')) {
+    throw new Error('Workstead could not reach the server. Reopen the app and try again.');
+  }
   const data = await response.json();
   if (!response.ok) throw Object.assign(new Error(data.error), data, {status:response.status});
   return data;
@@ -119,6 +122,7 @@ window.addEventListener('popstate', async () => {
 document.querySelector('#back').addEventListener('click', () => action(back));
 
 function login() {
+  clearDraftCache();
   business = null;
   appearance();
   setPage(`<form id="login" class="card stack"><div><h1>Workstead</h1><p class="muted">Less app. More business.</p></div>
@@ -317,6 +321,12 @@ function profile(record, entries) {
     if (event.target.dataset.duplicate) action(() => startDraft(record.id, 'invoice', 'duplicate', event.target.dataset.duplicate));
   };
   list();
+}
+
+function clearDraftCache() {
+  for (const key of Object.keys(sessionStorage)) {
+    if (key.startsWith('workstead-draft:')) sessionStorage.removeItem(key);
+  }
 }
 
 function draftKey(id) { return 'workstead-draft:' + id; }
@@ -797,7 +807,6 @@ function settings() {
   choice.onchange = () => { localStorage.setItem('workstead-appearance',choice.value); appearance(); };
   screen.querySelector('#logout').onclick = () => action(async () => {
     await api('/logout',{});
-    for (const key of Object.keys(sessionStorage)) if (key.startsWith('workstead-draft:')) sessionStorage.removeItem(key);
     history.replaceState({}, '', '/');
     login();
   });

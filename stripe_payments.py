@@ -10,6 +10,7 @@ import store
 from domain import Problem
 
 API_VERSION = '2026-11-18.endive'
+WEBHOOK_TOLERANCE = 300
 CHECKOUT_EVENTS = ('checkout.session.completed', 'checkout.session.async_payment_succeeded',
                    'checkout.session.async_payment_failed', 'checkout.session.expired')
 ADJUSTMENT_EVENTS = ('refund.created', 'refund.updated', 'refund.failed', 'charge.refunded',
@@ -34,7 +35,8 @@ def client():
     key, _ = configuration()
     if not key:
         raise Problem('Stripe sandbox credentials are not configured.', 503)
-    return stripe.StripeClient(key, stripe_version=API_VERSION, max_network_retries=2)
+    return stripe.StripeClient(key, stripe_version=API_VERSION, max_network_retries=2,
+                               http_client=stripe.RequestsClient(timeout=(5, 15)))
 
 
 def connected_account(db):
@@ -205,7 +207,10 @@ def webhook(raw, signature):
     if not secret:
         raise Problem('Stripe webhooks are not configured.', 503)
     try:
-        event = stripe.Webhook.construct_event(raw, signature, secret).to_dict()
+        timestamps = [part[2:] for part in signature.split(',') if part.startswith('t=')]
+        if len(timestamps) != 1 or abs(time.time() - int(timestamps[0])) > WEBHOOK_TOLERANCE:
+            raise ValueError('Webhook timestamp outside the signing window')
+        event = stripe.Webhook.construct_event(raw, signature, secret, tolerance=WEBHOOK_TOLERANCE).to_dict()
     except (ValueError, stripe.SignatureVerificationError):
         raise Problem('Invalid Stripe webhook signature.', 400)
     if event.get('livemode') is not False:
@@ -250,6 +255,8 @@ def webhook(raw, signature):
         row = db.execute('SELECT * FROM stripe_attempts WHERE id=?', (attempt_id,)).fetchone()
         if row['state'] == 'paid':
             return
+        if row['session_id'] and row['session_id'] != session['id']:
+            raise Problem('Stripe Checkout session does not match.', 409)
         doc = store.document(db, row['document_id'])
         if row['state'] != 'pending':
             raise Problem('Stripe payment needs balance reconciliation.', 409)

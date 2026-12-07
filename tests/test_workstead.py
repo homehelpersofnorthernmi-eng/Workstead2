@@ -1,10 +1,13 @@
+import base64
 import concurrent.futures
 import hashlib
 import hmac
 from http.client import HTTPConnection
+from io import BytesIO
 import http.cookiejar
 import json
 import os
+import shutil
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -19,6 +22,9 @@ from unittest.mock import Mock, patch
 from urllib.parse import urlsplit
 from uuid import uuid4
 
+from PIL import Image
+
+import backups
 import server
 import store
 import stripe
@@ -123,6 +129,96 @@ class WorksteadTests(unittest.TestCase):
             'import store,sys; db=store.business_db(sys.argv[1]); print(store.get(db.__enter__(),"customers",sys.argv[2])["data"]["name"])',
             self.tenant, self.customer], env=env, text=True)
         self.assertEqual(output.strip(), 'Jane Doe')
+
+    def test_security_headers_cross_site_requests_and_host_cookie(self):
+        self.assertNotIn('notes', self.ok('/customers')[0]['data'])
+        headers = {'Content-Type': 'application/json', 'X-Workstead-Request': '1', 'Sec-Fetch-Site': 'cross-site'}
+        self.assertEqual(self.client.request('/logout', {}, headers)[0], 403)
+        with patch.object(server, 'SECURE', True):
+            http = HTTPConnection('127.0.0.1', self.http.server_port, timeout=5)
+            try:
+                http.request('POST', '/api/login', json.dumps(dict(email='office@example.com', password=PASSWORD)),
+                             {'Content-Type': 'application/json', 'X-Workstead-Request': '1'})
+                with http.getresponse() as response:
+                    self.assertEqual(response.status, 200)
+                    cookie = response.getheader('Set-Cookie')
+                    self.assertTrue(cookie.startswith('__Host-workstead='))
+                    for flag in ('Secure', 'HttpOnly', 'SameSite=Strict', 'Path=/'):
+                        self.assertIn(flag, cookie)
+                    self.assertNotIn('Domain=', cookie)
+                    self.assertEqual(response.getheader('Cache-Control'), 'no-store')
+                    self.assertIn('max-age=', response.getheader('Strict-Transport-Security'))
+                    response.read()
+                name_value = cookie.split(';')[0]
+                for name, expected in ((name_value.replace('__Host-workstead', 'workstead'), 401), (name_value, 200)):
+                    http.request('GET', '/api/customers', headers={'Cookie': name})
+                    with http.getresponse() as response:
+                        self.assertEqual(response.status, expected)
+                        response.read()
+                http.request('POST', '/api/logout', '{}', {'Cookie': name_value,
+                             'Content-Type': 'application/json', 'X-Workstead-Request': '1'})
+                with http.getresponse() as response:
+                    self.assertEqual(response.status, 200)
+                    response.read()
+                http.request('GET', '/api/customers', headers={'Cookie': name_value})
+                with http.getresponse() as response:
+                    self.assertEqual(response.status, 401)
+            finally:
+                http.close()
+
+    def test_logo_upload_validation_and_resource_limit(self):
+        settings = self.ok('/settings')
+        def logo(raw, format='png'):
+            return f'data:image/{format};base64,' + base64.b64encode(raw).decode()
+        fixture = BytesIO()
+        Image.new('RGB', (16, 16)).save(fixture, format='PNG')
+        valid = logo(fixture.getvalue())
+        self.ok('/settings', dict(settings, logo=valid))
+        for invalid in (logo(b'<svg/>'), logo(fixture.getvalue(), 'jpeg'),
+                        logo(fixture.getvalue() + bytes(1_000_000)), valid[:-5]):
+            self.assertEqual(self.client.request('/settings', dict(settings, logo=invalid))[0], 400)
+        self.assertEqual(self.ok('/settings')['logo'], valid)
+
+    def test_backup_restore_preserves_records_and_revokes_sessions(self):
+        invoice = self.save(self.fill(self.draft()))
+        payment = self.document(invoice, '/payments', dict(id=uid(), amount='25', method='Cash'))
+        base = Path(self.temp.name)
+        backup = base.parent / (base.name + '-backup')
+        restored = base.parent / (base.name + '-restore')
+        for directory in (backup, restored):
+            self.addCleanup(shutil.rmtree, directory, ignore_errors=True)
+        self.assertEqual(backups.copy_data(base, backup), 3)
+        self.assertEqual(backups.copy_data(backup, restored, restore=True), 3)
+        self.assertEqual(restored.stat().st_mode & 0o777, 0o700)
+        with patch.object(store, 'DATA', restored):
+            with store.auth_db() as auth:
+                self.assertEqual(auth.execute('SELECT count(*) FROM sessions').fetchone()[0], 0)
+                self.assertEqual(auth.execute('SELECT count(*) FROM users').fetchone()[0], 3)
+            with store.business_db(self.tenant) as db:
+                self.assertEqual(store.document(db, invoice['id']), payment)
+            self.assertEqual(self.client.request('/customers')[0], 401)
+            self.assertEqual(self.client.login('office@example.com')[0], 200)
+        with self.assertRaises(ValueError):
+            backups.copy_data(backup, restored, restore=True)
+
+    def test_concurrent_last_balance_payment_and_link_revocation(self):
+        invoice = self.save(self.fill(self.draft()))
+        endpoint = '/documents/' + invoice['id']
+        link = self.document(invoice, '/delivery-link', dict(delivery_version=invoice['delivery_version']))
+        guest = Client(self.address).opener
+        with guest.open(self.address + link['url']) as response:
+            self.assertEqual(response.status, 200)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(lambda _: self.client.request(
+                endpoint + '/payments', dict(id=uid(), amount='125', method='Cash')), range(2)))
+        self.assertEqual(sorted(status for status, _ in results), [200, 400])
+        self.assertEqual(len(self.document(invoice)['payments']), 1)
+        subprocess.run([sys.executable, 'server.py', 'revoke-document-links', self.tenant, invoice['id']],
+                       env=dict(os.environ, WORKSTEAD_DATA=str(store.DATA)), check=True, capture_output=True)
+        with self.assertRaises(urllib.error.HTTPError) as error:
+            guest.open(self.address + link['url'])
+        with error.exception as response:
+            self.assertEqual(response.code, 404)
 
     def test_estimate_revisions_and_conversion(self):
         original_draft = self.fill(self.draft('estimate'))
@@ -307,17 +403,19 @@ class WorksteadTests(unittest.TestCase):
                        'amount_total': 10000, 'payment_intent': 'pi_fixture', 'metadata': params['metadata']}
 
             def send_event(account=account_id, signed=True, livemode=False, status='paid',
-                           event_type='checkout.session.completed', payload_object=None):
+                           event_type='checkout.session.completed', payload_object=None, time_offset=0):
                 event = {'id': 'evt_fixture', 'object': 'event', 'livemode': livemode,
                          'account': account, 'type': event_type,
                          'data': {'object': payload_object or dict(session, payment_status=status)}}
                 payload = json.dumps(event)
-                timestamp = int(time.time())
+                timestamp = int(time.time()) + time_offset
                 signature = hmac.new(secret.encode(), f'{timestamp}.{payload}'.encode(), hashlib.sha256).hexdigest()
                 headers = {'Stripe-Signature': f't={timestamp},v1={signature if signed else "bad"}'}
                 return self.client.request('/stripe/webhook', event, headers)[0]
 
             self.assertEqual(send_event(signed=False), 400)
+            self.assertEqual(send_event(time_offset=-600), 400)
+            self.assertEqual(send_event(time_offset=600), 400)
             self.assertEqual(send_event(livemode=True), 400)
             self.assertEqual(send_event(account='acct_wrong'), 409)
             self.assertEqual(send_event(status='unpaid'), 200)

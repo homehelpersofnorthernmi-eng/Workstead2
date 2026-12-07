@@ -1,2 +1,11 @@
 reportlab==4.4.9
+pillow==13.0.0
 stripe==17.1.0
+
+# Transitive dependencies pinned to the audited deployment versions.
+certifi==2026.11.20
+charset-normalizer==3.5.3
+idna==3.21
+requests==2.34.2
+typing-extensions==4.16.0
+urllib3==2.8.0
