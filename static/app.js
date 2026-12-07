@@ -580,15 +580,28 @@ function documentView(doc) {
       ${!invoice && !doc.approved_at ? button('Mark approved','id="approve"') : ''}
       ${!invoice && doc.approved_at && !doc.invoice_id ? button('Convert to invoice','id="convert"') : ''}
       ${doc.invoice_id ? link(docURL(doc.invoice_id),'View invoice','button secondary') : ''}
-      ${invoice && doc.balance > 0 ? link(url + '/payment','Record payment','button') : ''}
+      ${invoice && doc.balance > 0 && !doc.checkout_pending ? link(url + '/payment','Record payment','button') : ''}
+      ${doc.online_payment_available ? button('Payment link','id="online-payment-link"') : ''}
       ${sharePaymentInvoice ? pdfControls(doc) : ''}
     </div>
+    ${doc.checkout_pending ? '<p class="muted">Stripe checkout pending.</p>' : ''}
+    ${doc.online_payment_available ? '<div id="online-payment-address" class="card" hidden></div>' : ''}
     ${sharePaymentInvoice ? '<p id="delivery-help" class="muted" role="status"></p>' : ''}
     ${invoice && doc.payments.length ? `<section class="history stack"><h2>Payments</h2>${doc.payments.map(p =>
       `<div class="card"><div class="row"><strong>${html(p.method)}</strong><strong>${money(p.amount)}</strong></div>
       <small>${date(p.created_at)}${p.version > 1 ? ' · Corrected' : ''}</small><br>
-      ${link(url + '/payment/' + p.id,'Correct payment')}</div>`).join('')}</section>` : ''}`);
+      ${!p.stripe && !doc.checkout_pending ? link(url + '/payment/' + p.id,'Correct payment') : ''}</div>`).join('')}</section>` : ''}`);
   if (sharePaymentInvoice) bindPDFShare(doc);
+  const paymentLink = screen.querySelector('#online-payment-link');
+  if (paymentLink) paymentLink.onclick = () => action(async () => {
+    const result = await api(url + '/payment-link', {delivery_version:doc.delivery_version});
+    const target = screen.querySelector('#online-payment-address');
+    target.innerHTML = field('Customer sandbox payment link','payment-link',result.pay_url,'readonly');
+    target.hidden = false;
+    const input = target.querySelector('input');
+    input.focus();
+    input.select();
+  });
   const edit = screen.querySelector('#edit-document');
   if (edit) edit.onclick = () => action(() => startDraft(doc.customer_id, doc.kind, 'edit', doc.id));
   const approve = screen.querySelector('#approve');
@@ -676,12 +689,14 @@ function send(doc, customer) {
   const textForm = screen.querySelector('#text-send');
   const recipientButtons = [emailForm.querySelector('button'), textForm.querySelector('button')];
   let customerLink;
+  let paymentLink;
   let linkError;
 
   recipientButtons.forEach(control => { control.disabled = true; });
   help.textContent = 'Preparing the document link…';
   api(url + '/delivery-link', {delivery_version:doc.delivery_version}).then(result => {
     customerLink = new URL(result.url, location.origin);
+    paymentLink = result.pay_url;
     help.textContent = customerLink.hostname.endsWith('.preview.chatgpt.site')
       ? 'This private preview link works only for people with preview access.'
       : '';
@@ -698,7 +713,8 @@ function send(doc, customer) {
       message(linkError || new Error('The document link is still being prepared.'));
       return;
     }
-    const body = `View your ${doc.kind} from ${doc.snapshot.business.name}: ${customerLink.href}`;
+    const body = `View your ${doc.kind} from ${doc.snapshot.business.name}: ${customerLink.href}` +
+      (paymentLink ? `\nSandbox payment link: ${paymentLink}` : '');
     const separator = /iPad|iPhone|iPod/.test(navigator.userAgent) ? '&' : '?';
     const composer = document.createElement('a');
     composer.href = email
@@ -731,7 +747,7 @@ function send(doc, customer) {
 
 function paymentForm(doc, paymentID) {
   const payment = doc.payments.find(p => p.id === paymentID);
-  if (doc.kind !== 'invoice' || (paymentID && !payment) || (!payment && !doc.balance))
+  if (doc.checkout_pending || payment?.stripe || doc.kind !== 'invoice' || (paymentID && !payment) || (!payment && !doc.balance))
     throw new Error('This payment action is unavailable.');
   const id = crypto.randomUUID();
   setPage(`<h1>${payment ? 'Correct payment' : 'Record payment'}</h1>

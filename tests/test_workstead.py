@@ -1,4 +1,7 @@
 import concurrent.futures
+import hashlib
+import hmac
+from http.client import HTTPConnection
 import http.cookiejar
 import json
 import os
@@ -8,13 +11,18 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.request
+from unittest.mock import Mock, patch
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 import server
 import store
+import stripe
+import stripe_payments
 from domain import Problem, normalize_document
 
 PASSWORD = 'a test password with sufficient length'
@@ -247,6 +255,83 @@ class WorksteadTests(unittest.TestCase):
         third = self.draft()
         self.ok('/drafts/' + third['id'] + '/discard', dict(version=third['version']))
         self.assertEqual(self.client.request('/drafts/' + third['id'])[0], 404)
+
+    def test_stripe_checkout_posts_only_verified_sandbox_payments(self):
+        account_id = 'acct_test_merchant'
+        with store.business_db(self.tenant, write=True) as db:
+            db.execute('INSERT INTO stripe_connection VALUES (1,?)', (account_id,))
+        invoice = self.save(self.fill(self.draft()))
+        invoice = self.document(invoice, '/payments', dict(id=uid(), amount='25.00', method='Cash'))
+        secret = 'test-webhook-fixture'
+        sdk = Mock()
+        sdk.v2.core.accounts.retrieve.return_value = stripe.StripeObject.construct_from({
+            'livemode': False, 'configuration': {'merchant': {'capabilities': {
+                'card_payments': {'status': 'active'}}}},
+        }, None)
+        sdk.v1.checkout.sessions.create.return_value = stripe.StripeObject.construct_from({
+            'id': 'cs_test_fixture', 'livemode': False, 'url': 'https://checkout.stripe.com/test',
+        }, None)
+        sdk.v1.payment_intents.retrieve.return_value = stripe.StripeObject.construct_from({
+            'id': 'pi_fixture', 'livemode': False, 'status': 'succeeded', 'currency': 'usd',
+            'amount_received': 10000, 'latest_charge': {'created': 1700000000, 'payment_method_details': {
+                'type': 'card', 'card': {'wallet': {'type': 'apple_pay'}},
+            }},
+        }, None)
+        env = {'WORKSTEAD_STRIPE_KEY': 'rk_test_' + 'fixture', 'WORKSTEAD_STRIPE_WEBHOOK_SECRET': secret}
+        with patch.dict(os.environ, env), patch.object(server, 'PUBLIC_ORIGIN', 'https://pay.example.test'), \
+             patch.object(stripe_payments, 'client', return_value=sdk):
+            link = self.document(invoice, '/payment-link', dict(delivery_version=invoice['delivery_version']))
+            customer_path = urlsplit(link['pay_url']).path
+            guest = Client(self.address).opener
+            with guest.open(self.address + customer_path) as response:
+                self.assertIn(b'$100.00', response.read())
+
+            http = HTTPConnection('127.0.0.1', self.http.server_port, timeout=5)
+            try:
+                for _ in range(2):
+                    http.request('POST', customer_path, b'')
+                    with http.getresponse() as response:
+                        self.assertEqual(response.status, 303)
+                        self.assertEqual(response.headers['Location'], 'https://checkout.stripe.com/test')
+            finally:
+                http.close()
+            params, = sdk.v1.checkout.sessions.create.call_args.args
+            self.assertEqual(sdk.v1.checkout.sessions.create.call_count, 1)
+            self.assertEqual(params['line_items'][0]['price_data']['unit_amount'], 10000)
+            self.assertEqual(sdk.v1.checkout.sessions.create.call_args.kwargs['options']['stripe_account'], account_id)
+            self.assertEqual(self.client.request('/documents/' + invoice['id'] + '/payments',
+                                                 dict(id=uid(), amount='10', method='Cash'))[0], 409)
+            self.assertEqual(self.document(invoice)['balance'], 10000)
+            session = {'id': 'cs_test_fixture', 'object': 'checkout.session', 'livemode': False,
+                       'payment_status': 'paid', 'mode': 'payment', 'currency': 'usd',
+                       'amount_total': 10000, 'payment_intent': 'pi_fixture', 'metadata': params['metadata']}
+
+            def send_event(account=account_id, signed=True, livemode=False, status='paid'):
+                event = {'id': 'evt_fixture', 'object': 'event', 'livemode': livemode,
+                         'account': account, 'type': 'checkout.session.completed',
+                         'data': {'object': dict(session, payment_status=status)}}
+                payload = json.dumps(event)
+                timestamp = int(time.time())
+                signature = hmac.new(secret.encode(), f'{timestamp}.{payload}'.encode(), hashlib.sha256).hexdigest()
+                headers = {'Stripe-Signature': f't={timestamp},v1={signature if signed else "bad"}'}
+                return self.client.request('/stripe/webhook', event, headers)[0]
+
+            self.assertEqual(send_event(signed=False), 400)
+            self.assertEqual(send_event(livemode=True), 400)
+            self.assertEqual(send_event(account='acct_wrong'), 409)
+            self.assertEqual(send_event(status='unpaid'), 200)
+            self.assertEqual(self.document(invoice)['balance'], 10000)
+            self.assertEqual(send_event(), 200)
+            self.assertEqual(send_event(), 200)
+            result = self.document(invoice)
+            self.assertEqual(result['balance'], 0)
+            self.assertEqual(result['status'], 'Paid')
+            self.assertFalse(result['editable'])
+            payment, = [p for p in result['payments'] if p['stripe']]
+            self.assertEqual((payment['method'], payment['amount']), ('Apple Pay', 10000))
+            self.assertEqual(self.client.request('/documents/' + invoice['id'] + '/payments/' + payment['id'],
+                                                 dict(version=1, amount='0', method='Cash'))[0], 409)
+            self.assertTrue(self.document(invoice, '/pdf').startswith(b'%PDF-'))
 
     def test_invalid_financial_values(self):
         for price, quantity in [('-1','1'), ('1.001','1'), ('1','0'), ('1','Infinity'), ('0','1'), ('1','-1')]:

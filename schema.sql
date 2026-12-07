@@ -92,3 +92,20 @@ CREATE TABLE IF NOT EXISTS delivery_links (
     pdf BLOB NOT NULL
 );
 CREATE INDEX IF NOT EXISTS delivery_link_expiry ON delivery_links(expires);
+CREATE TABLE IF NOT EXISTS stripe_connection (
+    id INTEGER PRIMARY KEY CHECK (id=1),
+    account_id TEXT NOT NULL UNIQUE
+);
+CREATE TABLE IF NOT EXISTS stripe_attempts (
+    id TEXT PRIMARY KEY, document_id TEXT NOT NULL REFERENCES documents,
+    account_id TEXT NOT NULL, amount INTEGER NOT NULL CHECK (amount>0),
+    state TEXT NOT NULL CHECK (state IN ('pending','closed','paid')),
+    session_id TEXT UNIQUE, checkout_url TEXT, intent_id TEXT UNIQUE,
+    return_url TEXT NOT NULL, created INTEGER NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS stripe_one_pending_checkout
+ON stripe_attempts(document_id) WHERE state='pending';
+CREATE TABLE IF NOT EXISTS stripe_payment_links (
+    token_hash TEXT PRIMARY KEY REFERENCES delivery_links ON DELETE CASCADE,
+    revision INTEGER NOT NULL
+);

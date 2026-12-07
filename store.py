@@ -156,9 +156,15 @@ def payments(db, identifier):
 def document(db, identifier):
     doc = get(db, 'documents', identifier)
     doc['payments'] = payments(db, identifier)
+    doc['checkout_pending'] = db.execute(
+        "SELECT 1 FROM stripe_attempts WHERE document_id=? AND state='pending'", (identifier,)).fetchone() is not None
+    stripe_ids = {row[0] for row in db.execute(
+        "SELECT id FROM stripe_attempts WHERE document_id=? AND state='paid'", (identifier,))}
+    for payment in doc['payments']:
+        payment['stripe'] = payment['id'] in stripe_ids
     doc['received'] = sum(p['amount'] for p in doc['payments'])
     doc['balance'] = doc['data']['total'] - doc['received']
-    doc['editable'] = editable(doc)
+    doc['editable'] = editable(doc) and not doc['checkout_pending']
     linked = db.execute('SELECT id FROM documents WHERE source_id=?', (identifier,)).fetchone()
     doc['invoice_id'] = linked['id'] if linked else None
     if doc['kind'] == 'estimate':
@@ -347,6 +353,10 @@ def payment_save(db, identifier, body, payment_id=None):
         previous = next((p for p in doc['payments'] if p['id'] == payment_id), None)
         if not previous or previous['version'] != body.get('version'):
             raise Problem('This payment changed. Reopen the invoice to retry.', 409)
+    if doc['checkout_pending']:
+        raise Problem('A Stripe checkout is pending. Wait for it to complete or expire before changing payments.', 409)
+    if previous and previous['stripe']:
+        raise Problem('Stripe payments must be managed in the connected Stripe Dashboard.', 409)
     amount, method = cents(body.get('amount')), body.get('method')
     if method not in METHODS:
         raise Problem('Choose a payment method.')

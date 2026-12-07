@@ -14,12 +14,15 @@ import warnings
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
+from html import escape
 from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
 from PIL import Image
 import store
-from domain import Problem, clean
+import stripe_payments
+from stripe import StripeError
+from domain import Problem, clean, money
 from pdf import filename, make_pdf
 
 STATIC = store.ROOT / 'static'
@@ -88,9 +91,11 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('X-Content-Type-Options', 'nosniff')
         self.send_header('Referrer-Policy', 'no-referrer')
         self.send_header('X-Frame-Options', 'DENY')
+        checkout_form = urlsplit(self.path).path.startswith('/shared/') and urlsplit(self.path).path.endswith('/pay')
+        form_target = ' https://checkout.stripe.com' if checkout_form else ''
         self.send_header('Content-Security-Policy',
                          "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
-                         "connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
+                         f"connect-src 'self'; base-uri 'none'; form-action 'self'{form_target}; frame-ancestors 'none'")
         if SECURE:
             self.send_header('Strict-Transport-Security', 'max-age=31536000')
         for name, value in extra:
@@ -180,9 +185,54 @@ class Handler(BaseHTTPRequestHandler):
             ('X-Robots-Tag', 'noindex, nofollow, noarchive'),
         ])
 
-    def create_delivery_link(self, db, business_id, identifier, body):
+    def payment_page(self, route):
+        match = re.fullmatch(r'/shared/([0-9a-f-]{36})/([A-Za-z0-9_-]{43})/pay', route)
+        if not match or not PUBLIC_ORIGIN or not stripe_payments.ready():
+            raise Problem('This payment link is unavailable.', 404)
+        business_id, token = match.groups()
+        try:
+            with store.business_db(business_id) as db:
+                link = db.execute("""
+                    SELECT document_id, revision FROM stripe_payment_links JOIN delivery_links USING(token_hash)
+                    WHERE token_hash=? AND expires>?
+                """, (store.hash_token(token), int(time.time()))).fetchone()
+                if not link:
+                    raise Problem('This payment link is invalid or expired.', 404)
+                doc = store.document(db, link['document_id'])
+        except Problem as error:
+            if error.status in (400, 503):
+                raise Problem('This payment link is unavailable.', 404)
+            raise
+        if doc['revision'] != link['revision']:
+            raise Problem('This invoice changed. Ask the business for an updated link.', 409)
+        if self.command == 'POST':
+            location = stripe_payments.checkout(business_id, doc['id'], link['revision'], PUBLIC_ORIGIN + route)
+            return self.respond(303, b'', 'text/plain', [('Location', location)])
+        pdf_path = escape(route.removesuffix('/pay'))
+        balance = money(doc['balance'])
+        returned = parse_qs(urlsplit(self.path).query).get('checkout') == ['returned']
+        status = ('This invoice is paid.' if not doc['balance'] else
+                  'Stripe is confirming your payment. Refresh this page to check the balance.' if returned else
+                  f'Balance due {balance}')
+        form = ('<form method="post"><button>Open Stripe Checkout</button></form>'
+                if doc['balance'] and not returned else '')
+        page = f"""<!doctype html><html lang="en"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Workstead invoice</title><link rel="stylesheet" href="/style.css">
+<main class="frame stack"><h1>Invoice #{doc['number']}</h1>
+<p>{escape(doc['snapshot']['business']['name'])}</p><p>{status}</p>
+<p>Stripe sandbox. No real payment is collected.</p>{form}
+<p><a href="{pdf_path}">View invoice PDF</a></p></main></html>"""
+        self.respond(200, page.encode(), 'text/html; charset=utf-8',
+                     [('X-Robots-Tag', 'noindex, nofollow, noarchive')])
+
+    def create_delivery_link(self, db, business_id, identifier, body, payment_only=False):
         doc = store.document(db, identifier)
-        if doc['sent_at'] or doc['payment_ever'] or doc['delivery_version'] != body.get('delivery_version'):
+        can_pay = (PUBLIC_ORIGIN and stripe_payments.ready() and stripe_payments.connected_account(db)
+                   and doc['kind'] == 'invoice' and doc['balance'] > 0)
+        if (doc['delivery_version'] != body.get('delivery_version') or
+                (payment_only and not can_pay) or
+                (not payment_only and (doc['sent_at'] or doc['payment_ever']))):
             raise Problem('This document changed or can no longer be sent. Reopen it to continue.', 409)
         timestamp = int(time.time())
         token = secrets.token_urlsafe(32)
@@ -190,10 +240,26 @@ class Handler(BaseHTTPRequestHandler):
         db.execute('INSERT INTO delivery_links VALUES (?,?,?,?,?,?)', (
             store.hash_token(token), identifier, doc['delivery_version'], timestamp + DELIVERY_LINK_LIFETIME,
             filename(doc), make_pdf(doc)))
-        return {'url': f'{PUBLIC_ORIGIN}/shared/{business_id}/{token}'}
+        url = f'{PUBLIC_ORIGIN}/shared/{business_id}/{token}'
+        result = {'url': url}
+        if can_pay:
+            db.execute('INSERT INTO stripe_payment_links VALUES (?,?)', (store.hash_token(token), doc['revision']))
+            result['pay_url'] = url + '/pay'
+        return result
 
     def dispatch(self):
         route = urlsplit(self.path).path
+        if route == '/api/stripe/webhook' and self.command == 'POST':
+            length = int(self.headers.get('Content-Length', 0))
+            if not 0 < length <= 2_000_000:
+                raise Problem('Invalid Stripe webhook size.', 413)
+            stripe_payments.webhook(self.rfile.read(length), self.headers.get('Stripe-Signature', ''))
+            return self.result({'received': True})
+        if route.startswith('/shared/') and route.endswith('/pay'):
+            return self.payment_page(route)
+        if route == '/stripe/onboarding' and self.command == 'GET':
+            return self.respond(200, b'Check your account in Stripe. If the onboarding link expired, request a fresh link from your Workstead administrator.',
+                                'text/plain; charset=utf-8')
         if self.command == 'GET' and route.startswith('/shared/'):
             return self.shared_pdf(route)
         if self.command == 'GET' and not route.startswith('/api/'):
@@ -216,9 +282,9 @@ class Handler(BaseHTTPRequestHandler):
                 db.execute('DELETE FROM sessions WHERE token=?', (store.hash_token(self.session_cookie()),))
             return self.result({'ok': True}, extra=[self.cookie('', 0)])
         with store.business_db(user['business_id'], write=write) as db:
-            link = re.fullmatch(r'/api/documents/([0-9a-f-]{36})/delivery-link', route)
+            link = re.fullmatch(r'/api/documents/([0-9a-f-]{36})/(delivery-link|payment-link)', route)
             if write and link:
-                data = self.create_delivery_link(db, user['business_id'], link[1], body)
+                data = self.create_delivery_link(db, user['business_id'], link[1], body, link[2] == 'payment-link')
             else:
                 data = self.api(db, route.split('/')[2:], body, write)
         if isinstance(data, tuple):
@@ -262,7 +328,11 @@ class Handler(BaseHTTPRequestHandler):
                 db.execute('DELETE FROM drafts WHERE id=?', (draft['id'],))
                 return {'ok': True}
             case ['documents', identifier] if not write:
-                return store.document(db, store.key(identifier))
+                doc = store.document(db, store.key(identifier))
+                doc['online_payment_available'] = bool(
+                    PUBLIC_ORIGIN and stripe_payments.ready() and stripe_payments.connected_account(db)
+                    and doc['kind'] == 'invoice' and doc['balance'] > 0)
+                return doc
             case ['documents', identifier, 'pdf'] if not write:
                 doc = store.document(db, store.key(identifier))
                 version = parse_qs(urlsplit(self.path).query).get('delivery_version')
@@ -284,6 +354,9 @@ class Handler(BaseHTTPRequestHandler):
             self.result(dict(error=str(error), **error.details), error.status)
         except (BrokenPipeError, ConnectionResetError):
             return
+        except StripeError as error:
+            logging.warning('Stripe request failed (%s, HTTP %s)', type(error).__name__, error.http_status)
+            self.result({'error': 'Stripe could not finish the sandbox request. Try again or check your Stripe setup.'}, 503)
         except sqlite3.IntegrityError:
             logging.exception('Database integrity check failed')
             self.result({'error': 'The record could not be saved because it conflicts with another change.'}, 409)
@@ -303,9 +376,13 @@ def main():
     add = commands.add_parser('add-user')
     add.add_argument('business_id')
     add.add_argument('email')
+    commands.add_parser('stripe-onboard').add_argument('business_id')
     args = parser.parse_args()
     os.umask(0o077)
-    if args.command:
+    if args.command == 'stripe-onboard':
+        identifier, url = stripe_payments.provision_account(store.key(args.business_id), PUBLIC_ORIGIN)
+        print(f'Stripe sandbox account: {identifier}\nOnboarding URL: {url}')
+    elif args.command:
         password = getpass.getpass('Password: ')
         if password != getpass.getpass('Confirm password: '):
             raise SystemExit('Passwords differ.')
@@ -316,6 +393,7 @@ def main():
             raise SystemExit(str(error))
         print(f'Business ID: {identifier}')
     else:
+        stripe_payments.configuration()
         logging.basicConfig(level=logging.INFO)
         with store.auth_db(write=True, initialize=True) as db:
             businesses = [row[0] for row in db.execute('SELECT DISTINCT business_id FROM users')]

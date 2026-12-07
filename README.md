@@ -43,3 +43,17 @@ PYTHONPATH=. python tests/browser_workstead.py
 ```
 
 Both suites use separate temporary databases and test credentials. The Chromium test uses an Android Pixel 7 profile and a desktop profile. It verifies direct email and SMS composer URLs, signed-out PDF access, the file passed to the share API, the download fallback, and explicit sent confirmation. Opening an installed messaging app and sending from it require a physical device check.
+
+## Stripe sandbox payments
+
+Workstead uses hosted Stripe Checkout and Connect direct charges. Each connected business receives its own invoice payments. The integration accepts only sandbox API keys and sandbox events. Existing manual payments continue to work when Stripe is unconfigured.
+
+1. Bind a restricted **sandbox** key to `WORKSTEAD_STRIPE_KEY` using the host's secret store. Grant the minimum Stripe access needed for Accounts v2 and Account Links, Checkout Sessions, and retrieving PaymentIntents with their charge details.
+2. Route the customer-facing `/shared/` pages, their `/style.css`, `/stripe/onboarding`, and the Stripe webhook path to the running Workstead server. Set `WORKSTEAD_DOCUMENT_ORIGIN` to the customer-reachable HTTPS origin. The private Codex preview gateway cannot take public webhook requests.
+3. Set up a sandbox **Connected accounts** webhook destination at `/api/stripe/webhook`. Select `checkout.session.completed`, `checkout.session.async_payment_succeeded`, `checkout.session.async_payment_failed`, and `checkout.session.expired`. Bind that destination's signing secret as `WORKSTEAD_STRIPE_WEBHOOK_SECRET`. Restart Workstead after binding both credentials. For local tests, Stripe CLI can forward connected-account events to the local endpoint with `stripe listen --forward-connect-to http://127.0.0.1:3000/api/stripe/webhook`.
+4. With the same data directory, run `python server.py stripe-onboard BUSINESS_ID` as the Workstead host operator. Open the one-time Stripe onboarding link and complete sandbox onboarding. Rerun the command to generate a fresh link for the same account. An active card-payments capability is required before opening Checkout.
+5. Use **Payment link** on an unpaid invoice or send the invoice through Workstead's Email or Text workflow. Complete Checkout with a Stripe sandbox test payment method. The invoice updates after the signed webhook is processed.
+
+Checkout reserves the outstanding balance while Stripe can still collect it. Manual amounts and invoice edits are available again if the attempt expires or fails, subject to the original invoice rules. Checkout retries reuse the same session. Because Stripe payouts and refunds are external, Stripe payment rows cannot be edited through the manual payment-correction form. Refund and dispute events do not currently reconcile back into Workstead. Review them in Stripe.
+
+Automated tests use the real Stripe signature verifier and fixture responses for the outbound Stripe API. They do not charge a Stripe account.
