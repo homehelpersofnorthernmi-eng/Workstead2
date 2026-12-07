@@ -14,7 +14,7 @@ import warnings
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
 from PIL import Image
@@ -219,6 +219,9 @@ class Handler(BaseHTTPRequestHandler):
                 return store.document(db, store.key(identifier))
             case ['documents', identifier, 'pdf'] if not write:
                 doc = store.document(db, store.key(identifier))
+                version = parse_qs(urlsplit(self.path).query).get('delivery_version')
+                if version is not None and version != [str(doc['delivery_version'])]:
+                    raise Problem('This document changed. Reopen it to download the current PDF.', 409)
                 return make_pdf(doc), filename(doc)
             case ['documents', identifier, action] if write and action in ('approve', 'send'):
                 return store.lifecycle(db, store.key(identifier), action, body)

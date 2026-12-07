@@ -2,7 +2,7 @@
 
 Less app. More business.
 
-Workstead is a mobile-first customer directory with estimates, invoices, drafts and payment records. Device email, SMS and sharing are started by the user. An explicit confirmation records sending. Download a PDF to attach it in email or text, or share the PDF directly on devices that support file sharing.
+Workstead is a mobile-first customer directory with estimates, invoices, drafts and payment records. Email, Text message and Share pass the PDF to the device’s share sheet when file sharing is supported. Choose a mail or messaging app and enter the recipient shown in Workstead. On other devices, download the PDF and attach it manually using the email or messaging app. Only explicit confirmation records that a document was sent.
 
 ## Run locally
 
@@ -34,10 +34,10 @@ Workstead uses SQLite without a paid database or messaging dependency. The accou
 python -m unittest discover -s tests -v
 ```
 
-For the browser workflow, install Python Playwright and Chromium, then run:
+For the browser workflow, install Python Playwright, Chromium and Poppler’s pdftotext, then run:
 
 ```sh
 PYTHONPATH=. python tests/browser_workstead.py
 ```
 
-Both suites use separate temporary databases and test credentials. The Chromium test verifies the UI and PDF download. Sending through installed email and SMS apps and native file sharing depend on the device and remain manual.
+Both suites use separate temporary databases and test credentials. The Chromium test verifies the generated PDFs, the files passed to the browser share API, the desktop attachment fallback, and explicit sent confirmation. Sending through installed email and messaging apps remains a device-level check.

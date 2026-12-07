@@ -131,6 +131,11 @@ class WorksteadTests(unittest.TestCase):
         self.assertEqual(self.save(draft)['sent_at'], sent['sent_at'])
         revised = self.save(self.fill(self.draft(mode='edit', document_id=estimate['id']), '60.00'))
         self.assertIsNone(revised['sent_at'])
+        stale_pdf = self.client.request('/documents/' + estimate['id'] +
+                                        '/pdf?delivery_version=' + str(sent['delivery_version']))
+        self.assertEqual(stale_pdf[0], 409)
+        self.assertTrue(self.document(revised, '/pdf?delivery_version=' +
+                                      str(revised['delivery_version'])).startswith(b'%PDF-'))
         self.assertEqual(revised['created_at'], estimate['created_at'])
         stale = self.client.request('/documents/' + estimate['id'] + '/send', dict(delivery_version=sent['delivery_version']))
         self.assertEqual(stale[0], 409)

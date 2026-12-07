@@ -523,7 +523,8 @@ function paper(doc) {
     ${b.logo ? `<img class="logo" src="${html(b.logo)}" alt="${html(b.name)} logo">` : ''}</div>
     <h2>${title(doc.kind)}${doc.number == null ? '' : ' #' + doc.number}</h2>
     <p class="muted">${date(doc.created_at)}</p>
-    <div><strong>${html(c.name)}</strong><div>${html(d.property)}</div></div>
+    <div><strong>${html(c.name)}</strong>
+    ${[c.phone,c.email,d.property].filter(Boolean).map(v => `<div>${html(v)}</div>`).join('')}</div>
     <table><thead><tr><th scope="col">Service</th><th scope="col">Amount</th></tr></thead><tbody>
     ${d.items.map(item => `<tr><td>${html(item.description)}${item.quantity ? `<br><small>${html(item.quantity)} × ${money(item.price)}</small>` : ''}</td>
     <td>${money(item.amount)}</td></tr>`).join('')}</tbody></table>
@@ -599,47 +600,94 @@ function send(doc, customer) {
     return;
   }
   const label = title(doc.kind) + (doc.number == null ? '' : ' #' + doc.number);
-  const body = `${label} from ${doc.snapshot.business.name} for ${doc.snapshot.customer.name}. Total ${money(doc.data.total)}. Thank you for your business.`;
+  const pdfURL = '/api' + url + '/pdf?delivery_version=' + doc.delivery_version;
+  const pdfName = doc.number == null ? 'Estimate.pdf' : 'Invoice-' + doc.number + '.pdf';
   setPage(`<h1>Send ${doc.kind}</h1><div class="card stack">
     <form id="email-send" class="stack">${field('Email address','email',customer.email,'type="email" required')}<button>Email</button></form>
     <form id="text-send" class="stack">${field('Phone number','phone',customer.phone,'type="tel" required')}<button>Text message</button></form>
     ${button('Share','id="share"','')}
-    <a class="button secondary" href="/api${url}/pdf" download>Download PDF</a>
-    <p class="muted">For email or text, download the PDF and attach it in your app. Share can attach the PDF on supported devices.</p>
-    ${errorBox}<div id="confirmation" hidden><p>Confirm once you’ve sent the document.</p>
+    <a class="button secondary" href="${pdfURL}" download>Download PDF</a>
+    <p id="delivery-help" class="muted" role="status"></p>
+    <a id="composer" class="button secondary" hidden></a>
+    ${errorBox}<div id="confirmation" hidden><p>Confirm once you’ve sent the PDF.</p>
       ${button('Confirm sent','id="confirm-sent"')}</div></div>`);
   const confirmation = screen.querySelector('#confirmation');
+  const help = screen.querySelector('#delivery-help');
+  const composer = screen.querySelector('#composer');
+  const supportsShare = typeof navigator.share === 'function' && typeof navigator.canShare === 'function';
+  let shareFile;
+
+  function manualDelivery(channel, recipient) {
+    if (!channel) {
+      help.textContent = `Download ${pdfName}, then attach it in the app you want to share with.`;
+      confirmation.hidden = false;
+      return;
+    }
+    const email = channel === 'email';
+    const app = email ? 'email app' : 'messaging app';
+    const body = `Please see the attached ${doc.kind} from ${doc.snapshot.business.name}.`;
+    const separator = /iPad|iPhone|iPod/.test(navigator.userAgent) ? '&' : '?';
+    help.textContent = `Download ${pdfName}, then attach it to your message for ${recipient} in your ${app}.`;
+    composer.href = email
+      ? 'mailto:' + encodeURIComponent(recipient) + '?subject=' + encodeURIComponent(label) + '&body=' + encodeURIComponent(body)
+      : 'sms:' + recipient + separator + 'body=' + encodeURIComponent(body);
+    composer.textContent = 'Open ' + app;
+    composer.hidden = false;
+    confirmation.hidden = false;
+  }
+
+  async function deliver(channel, recipient) {
+    screen.querySelector('[data-error]').textContent = '';
+    composer.hidden = true;
+    confirmation.hidden = true;
+    if (!shareFile || !navigator.canShare({files:[shareFile]})) {
+      manualDelivery(channel, recipient);
+      return;
+    }
+    help.textContent = channel
+      ? `Choose your ${channel === 'email' ? 'email' : 'messaging'} app and address the PDF to ${recipient}.`
+      : 'Choose an app to share the attached PDF.';
+    try {
+      await navigator.share({title:label, files:[shareFile]});
+      confirmation.hidden = false;
+    } catch (error) {
+      if (error.name === 'AbortError') {
+        help.textContent = 'Sharing canceled. You can try again or download the PDF.';
+        return;
+      }
+      manualDelivery(channel, recipient);
+    }
+  }
+
+  if (supportsShare) {
+    const controls = [...screen.querySelectorAll('#email-send button, #text-send button, #share')];
+    controls.forEach(control => { control.disabled = true; });
+    help.textContent = 'Preparing the PDF…';
+    fetch(pdfURL).then(response => {
+      if (!response.ok || !response.headers.get('Content-Type')?.startsWith('application/pdf')) {
+        throw new Error('PDF unavailable');
+      }
+      return response.blob();
+    }).then(blob => {
+      shareFile = new File([blob], pdfName, {type:'application/pdf'});
+      help.textContent = 'Choose how to send the PDF.';
+    }).catch(() => {
+      help.textContent = 'The PDF could not be prepared for sharing. Try Download PDF or reopen this screen.';
+    }).finally(() => {
+      controls.forEach(control => { control.disabled = false; });
+    });
+  }
   screen.querySelector('#email-send').onsubmit = event => {
     event.preventDefault();
-    const email = formData(event.target).email;
-    confirmation.hidden = false;
-    window.location.href = 'mailto:' + encodeURIComponent(email) + '?subject=' + encodeURIComponent(label) + '&body=' + encodeURIComponent(body);
+    action(() => deliver('email', formData(event.target).email.trim()));
   };
   screen.querySelector('#text-send').onsubmit = event => {
     event.preventDefault();
     const phone = formData(event.target).phone.replace(/[^\d+]/g,'');
     if (!/^[+]?\d{3,20}$/.test(phone)) return message(new Error('Enter a valid recipient phone number.'));
-    confirmation.hidden = false;
-    const separator = /iPad|iPhone|iPod/.test(navigator.userAgent) ? '&' : '?';
-    window.location.href = 'sms:' + phone + separator + 'body=' + encodeURIComponent(body);
+    action(() => deliver('text', phone));
   };
-  const pdfName = doc.number == null ? 'Estimate.pdf' : 'Invoice-' + doc.number + '.pdf';
-  let shareFile;
-  if (navigator.share) fetch('/api' + url + '/pdf')
-    .then(response => {
-      if (!response.ok) throw new Error('The PDF could not be generated.');
-      return response.blob();
-    })
-    .then(blob => { shareFile = new File([blob],pdfName,{type:'application/pdf'}); })
-    .catch(() => {});
-  screen.querySelector('#share').onclick = () => action(async () => {
-    if (!navigator.share || !navigator.canShare?.({files:[shareFile].filter(Boolean)})) {
-      throw new Error('PDF sharing is unavailable or still loading. Use Download PDF to share it from your device.');
-    }
-    try { await navigator.share({title:label,files:[shareFile]}); }
-    catch (error) { if (error.name === 'AbortError') return; throw error; }
-    confirmation.hidden = false;
-  });
+  screen.querySelector('#share').onclick = () => action(() => deliver());
   screen.querySelector('#confirm-sent').onclick = () => action(async () => {
     if (!confirm('Confirm that you sent the document?')) return;
     await api(url + '/send', {delivery_version:doc.delivery_version});

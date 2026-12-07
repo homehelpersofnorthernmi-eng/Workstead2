@@ -1,4 +1,5 @@
 import base64
+from datetime import datetime
 from io import BytesIO
 from xml.sax.saxutils import escape
 
@@ -28,21 +29,26 @@ def make_pdf(doc):
         width, height = ImageReader(raw).getSize()
         scale = min(120 / width, 70 / height)
         logo = Image(raw, width * scale, height * scale, hAlign='RIGHT')
+    label = doc['kind'].title()
+    if doc['number'] is not None:
+        label += f" #{doc['number']}"
+    created = datetime.fromisoformat(doc['created_at'])
+    display_date = f"{created:%b} {created.day}, {created.year}"
     story = [Table([[heading, logo]], colWidths=[350, 154],
                    style=[('VALIGN', (0, 0), (-1, -1), 'TOP'), ('ALIGN', (1, 0), (1, 0), 'RIGHT')]),
-             Spacer(1, 16), paragraph(doc['kind'].title(), 'Title'),
-             paragraph(doc['created_at'][:10])]
-    if doc['number'] is not None:
-        story.append(paragraph(f"Invoice #{doc['number']}"))
+             Spacer(1, 16), paragraph(label, 'Heading1'), paragraph(display_date)]
     data = doc['data']
-    story.extend([paragraph(doc['snapshot']['customer']['name'], 'Heading3'),
-                  paragraph(data['property']), Spacer(1, 10)])
-    rows = [['Service', 'Quantity', 'Rate', 'Amount']]
+    customer = doc['snapshot']['customer']
+    story.append(paragraph(customer['name'], 'Heading3'))
+    story.extend(paragraph(value) for value in (customer.get('phone'), customer.get('email'), data['property']) if value)
+    story.append(Spacer(1, 10))
+    rows = [['Service', 'Amount']]
     for line in data['items']:
-        rows.append([paragraph(line['description']), line['quantity'] or '',
-                     money(line['price']) if line['quantity'] else '', money(line['amount'])])
-    story.append(LongTable(rows, colWidths=[236, 80, 88, 100], repeatRows=1, splitInRow=1, style=[
-        ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#EDF2F7')),
+        description = [paragraph(line['description'])]
+        if line['quantity']:
+            description.append(paragraph(f"{line['quantity']} × {money(line['price'])}"))
+        rows.append([description, money(line['amount'])])
+    story.append(LongTable(rows, colWidths=[386, 118], repeatRows=1, splitInRow=1, style=[
         ('ALIGN', (1, 0), (-1, -1), 'RIGHT'), ('VALIGN', (0, 0), (-1, -1), 'TOP'),
         ('BOTTOMPADDING', (0, 0), (-1, -1), 8), ('LINEBELOW', (0, 0), (-1, -1), .3, colors.lightgrey)]))
     totals = [['Total', money(data['total'])]]
