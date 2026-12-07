@@ -159,6 +159,36 @@ class WorksteadTests(unittest.TestCase):
             with self.assertRaises(sqlite3.IntegrityError):
                 db.execute('UPDATE documents SET data=data WHERE id=?', (invoice['id'],))
 
+    def test_customer_link_is_scoped_immutable_and_expires(self):
+        estimate = self.save(self.fill(self.draft('estimate')))
+        endpoint = '/documents/' + estimate['id'] + '/delivery-link'
+        request = dict(delivery_version=estimate['delivery_version'])
+        self.assertEqual(Client(self.address).request(endpoint, request)[0], 401)
+        url = self.address + self.ok(endpoint, request)['url']
+        self.assertIsNone(self.document(estimate)['sent_at'])
+        guest = Client(self.address).opener
+        with guest.open(url) as response:
+            self.assertIn('inline; filename="Estimate.pdf"', response.headers['Content-Disposition'])
+            initial_pdf = response.read()
+            self.assertTrue(initial_pdf.startswith(b'%PDF-'))
+        sent = self.document(estimate, '/send', request)
+        self.assertIsNotNone(sent['sent_at'])
+        self.assertEqual(self.client.request(endpoint, request)[0], 409)
+        self.save(self.fill(self.draft(mode='edit', document_id=estimate['id']), '80.00'))
+        with guest.open(url) as response:
+            self.assertEqual(response.read(), initial_pdf)
+        for invalid in (url.replace(self.tenant, uid()), url[:-1] + ('a' if url[-1] != 'a' else 'b')):
+            with self.assertRaises(urllib.error.HTTPError) as error:
+                guest.open(invalid)
+            with error.exception as response:
+                self.assertEqual(response.code, 404)
+        with store.business_db(self.tenant, write=True) as db:
+            db.execute('UPDATE delivery_links SET expires=0')
+        with self.assertRaises(urllib.error.HTTPError) as error:
+            guest.open(url)
+        with error.exception as response:
+            self.assertEqual(response.code, 404)
+
     def test_invoice_payments_corrections_and_duplicate(self):
         invoice = self.save(self.fill(self.draft()))
         self.assertTrue(invoice['editable'])

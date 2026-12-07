@@ -25,6 +25,10 @@ from pdf import filename, make_pdf
 STATIC = store.ROOT / 'static'
 SECURE = os.getenv('WORKSTEAD_INSECURE_HTTP') != '1'
 SESSION_LENGTH = 7 * 24 * 3600
+DELIVERY_LINK_LIFETIME = 30 * 24 * 3600
+PUBLIC_ORIGIN = os.getenv('WORKSTEAD_DOCUMENT_ORIGIN', '').rstrip('/')
+if PUBLIC_ORIGIN and not re.fullmatch(r'https://[A-Za-z0-9.-]+(?::[0-9]+)?', PUBLIC_ORIGIN):
+    raise ValueError('WORKSTEAD_DOCUMENT_ORIGIN must be an HTTPS origin without a path.')
 ATTEMPTS = {}
 ATTEMPT_LOCK = threading.Lock()
 
@@ -71,7 +75,10 @@ def update_settings(db, body):
 
 class Handler(BaseHTTPRequestHandler):
     def log_request(self, code='-', size='-'):
-        logging.info('%s %s %s', self.command, urlsplit(self.path).path, code)
+        path = urlsplit(self.path).path
+        if path.startswith('/shared/'):
+            path = '/shared/[redacted]'
+        logging.info('%s %s %s', self.command, path, code)
 
     def respond(self, status, raw, content_type, extra=()):
         self.send_response(status)
@@ -152,8 +159,43 @@ class Handler(BaseHTTPRequestHandler):
             raise Problem('Sign in to continue.', 401)
         return user
 
+    def shared_pdf(self, route):
+        match = re.fullmatch(r'/shared/([0-9a-f-]{36})/([A-Za-z0-9_-]{43})', route)
+        if not match:
+            raise Problem('This document link is invalid or expired.', 404)
+        business, token = match.groups()
+        try:
+            with store.business_db(business) as db:
+                result = db.execute(
+                    'SELECT filename,pdf FROM delivery_links WHERE token_hash=? AND expires>?',
+                    (store.hash_token(token), int(time.time()))).fetchone()
+        except Problem as error:
+            if error.status not in (400, 503):
+                raise
+            result = None
+        if not result:
+            raise Problem('This document link is invalid or expired.', 404)
+        self.respond(200, result['pdf'], 'application/pdf', [
+            ('Content-Disposition', f'inline; filename="{result["filename"]}"'),
+            ('X-Robots-Tag', 'noindex, nofollow, noarchive'),
+        ])
+
+    def create_delivery_link(self, db, business_id, identifier, body):
+        doc = store.document(db, identifier)
+        if doc['sent_at'] or doc['payment_ever'] or doc['delivery_version'] != body.get('delivery_version'):
+            raise Problem('This document changed or can no longer be sent. Reopen it to continue.', 409)
+        timestamp = int(time.time())
+        token = secrets.token_urlsafe(32)
+        db.execute('DELETE FROM delivery_links WHERE expires<=?', (timestamp,))
+        db.execute('INSERT INTO delivery_links VALUES (?,?,?,?,?,?)', (
+            store.hash_token(token), identifier, doc['delivery_version'], timestamp + DELIVERY_LINK_LIFETIME,
+            filename(doc), make_pdf(doc)))
+        return {'url': f'{PUBLIC_ORIGIN}/shared/{business_id}/{token}'}
+
     def dispatch(self):
         route = urlsplit(self.path).path
+        if self.command == 'GET' and route.startswith('/shared/'):
+            return self.shared_pdf(route)
         if self.command == 'GET' and not route.startswith('/api/'):
             assets = {'/app.js': ('app.js', 'text/javascript'), '/style.css': ('style.css', 'text/css')}
             if route in assets:
@@ -174,7 +216,11 @@ class Handler(BaseHTTPRequestHandler):
                 db.execute('DELETE FROM sessions WHERE token=?', (store.hash_token(self.session_cookie()),))
             return self.result({'ok': True}, extra=[self.cookie('', 0)])
         with store.business_db(user['business_id'], write=write) as db:
-            data = self.api(db, route.split('/')[2:], body, write)
+            link = re.fullmatch(r'/api/documents/([0-9a-f-]{36})/delivery-link', route)
+            if write and link:
+                data = self.create_delivery_link(db, user['business_id'], link[1], body)
+            else:
+                data = self.api(db, route.split('/')[2:], body, write)
         if isinstance(data, tuple):
             raw, name = data
             return self.respond(200, raw, 'application/pdf',

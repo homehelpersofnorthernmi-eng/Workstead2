@@ -83,3 +83,12 @@ WHEN NEW.source_id IS NOT NULL AND NOT EXISTS (
       AND customer_id=NEW.customer_id AND data=NEW.data AND snapshot=NEW.snapshot
 )
 BEGIN SELECT RAISE(ABORT,'Conversion must match the approved estimate'); END;
+CREATE TABLE IF NOT EXISTS delivery_links (
+    token_hash TEXT PRIMARY KEY,
+    document_id TEXT NOT NULL REFERENCES documents,
+    delivery_version INTEGER NOT NULL,
+    expires INTEGER NOT NULL,
+    filename TEXT NOT NULL,
+    pdf BLOB NOT NULL
+);
+CREATE INDEX IF NOT EXISTS delivery_link_expiry ON delivery_links(expires);

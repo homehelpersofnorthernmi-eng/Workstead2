@@ -608,45 +608,87 @@ function send(doc, customer) {
     ${button('Share','id="share"','')}
     <a class="button secondary" href="${pdfURL}" download>Download PDF</a>
     <p id="delivery-help" class="muted" role="status"></p>
-    <a id="composer" class="button secondary" hidden></a>
-    ${errorBox}<div id="confirmation" hidden><p>Confirm once you’ve sent the PDF.</p>
+    ${errorBox}<div id="confirmation" hidden><p>Confirm once you’ve sent the document.</p>
       ${button('Confirm sent','id="confirm-sent"')}</div></div>`);
   const confirmation = screen.querySelector('#confirmation');
   const help = screen.querySelector('#delivery-help');
-  const composer = screen.querySelector('#composer');
   const supportsShare = typeof navigator.share === 'function' && typeof navigator.canShare === 'function';
+  const shareButton = screen.querySelector('#share');
+  const emailForm = screen.querySelector('#email-send');
+  const textForm = screen.querySelector('#text-send');
+  const recipientButtons = [emailForm.querySelector('button'), textForm.querySelector('button')];
   let shareFile;
+  let customerLink;
+  let linkError;
 
-  function manualDelivery(channel, recipient) {
-    if (!channel) {
-      help.textContent = `Download ${pdfName}, then attach it in the app you want to share with.`;
-      confirmation.hidden = false;
+  recipientButtons.forEach(control => { control.disabled = true; });
+  help.textContent = 'Preparing the document link…';
+  api(url + '/delivery-link', {delivery_version:doc.delivery_version}).then(result => {
+    customerLink = new URL(result.url, location.origin);
+    help.textContent = customerLink.hostname.endsWith('.preview.chatgpt.site')
+      ? 'This private preview link works only for people with preview access.'
+      : '';
+  }).catch(error => {
+    linkError = error;
+    help.textContent = 'Could not prepare the document link. Reopen this screen to try again.';
+  }).finally(() => {
+    recipientButtons.forEach(control => { control.disabled = false; });
+  });
+
+  function openComposer(email, recipient) {
+    screen.querySelector('[data-error]').textContent = '';
+    if (!customerLink) {
+      message(linkError || new Error('The document link is still being prepared.'));
       return;
     }
-    const email = channel === 'email';
-    const app = email ? 'email app' : 'messaging app';
-    const body = `Please see the attached ${doc.kind} from ${doc.snapshot.business.name}.`;
+    const body = `View your ${doc.kind} from ${doc.snapshot.business.name}: ${customerLink.href}`;
     const separator = /iPad|iPhone|iPod/.test(navigator.userAgent) ? '&' : '?';
-    help.textContent = `Download ${pdfName}, then attach it to your message for ${recipient} in your ${app}.`;
+    const composer = document.createElement('a');
     composer.href = email
-      ? 'mailto:' + encodeURIComponent(recipient) + '?subject=' + encodeURIComponent(label) + '&body=' + encodeURIComponent(body)
+      ? 'mailto:' + encodeURIComponent(recipient).replace(/%40/g, '@') + '?subject=' + encodeURIComponent(label) + '&body=' + encodeURIComponent(body)
       : 'sms:' + recipient + separator + 'body=' + encodeURIComponent(body);
-    composer.textContent = 'Open ' + app;
-    composer.hidden = false;
     confirmation.hidden = false;
+    screen.append(composer);
+    composer.click();
+    composer.remove();
   }
 
-  async function deliver(channel, recipient) {
-    screen.querySelector('[data-error]').textContent = '';
-    composer.hidden = true;
+  emailForm.onsubmit = event => {
+    event.preventDefault();
+    openComposer(true, formData(event.target).email.trim());
+  };
+  textForm.onsubmit = event => {
+    event.preventDefault();
+    const phone = formData(event.target).phone.replace(/[^\d+]/g,'');
+    if (!/^[+]?\d{3,20}$/.test(phone)) return message(new Error('Enter a valid recipient phone number.'));
+    openComposer(false, phone);
+  };
+
+  if (supportsShare) {
+    shareButton.disabled = true;
+    fetch(pdfURL).then(response => {
+      if (!response.ok || !response.headers.get('Content-Type')?.startsWith('application/pdf')) {
+        throw new Error('PDF unavailable');
+      }
+      return response.blob();
+    }).then(blob => {
+      shareFile = new File([blob], pdfName, {type:'application/pdf'});
+    }).catch(() => {
+      shareFile = null;
+    }).finally(() => {
+      shareButton.disabled = false;
+    });
+  }
+  function manualShare() {
+    confirmation.hidden = false;
+    help.textContent = `Download ${pdfName}, then attach it in the app you want to share with.`;
+  }
+  shareButton.onclick = () => action(async () => {
     confirmation.hidden = true;
     if (!shareFile || !navigator.canShare({files:[shareFile]})) {
-      manualDelivery(channel, recipient);
+      manualShare();
       return;
     }
-    help.textContent = channel
-      ? `Choose your ${channel === 'email' ? 'email' : 'messaging'} app and address the PDF to ${recipient}.`
-      : 'Choose an app to share the attached PDF.';
     try {
       await navigator.share({title:label, files:[shareFile]});
       confirmation.hidden = false;
@@ -655,39 +697,9 @@ function send(doc, customer) {
         help.textContent = 'Sharing canceled. You can try again or download the PDF.';
         return;
       }
-      manualDelivery(channel, recipient);
+      manualShare();
     }
-  }
-
-  if (supportsShare) {
-    const controls = [...screen.querySelectorAll('#email-send button, #text-send button, #share')];
-    controls.forEach(control => { control.disabled = true; });
-    help.textContent = 'Preparing the PDF…';
-    fetch(pdfURL).then(response => {
-      if (!response.ok || !response.headers.get('Content-Type')?.startsWith('application/pdf')) {
-        throw new Error('PDF unavailable');
-      }
-      return response.blob();
-    }).then(blob => {
-      shareFile = new File([blob], pdfName, {type:'application/pdf'});
-      help.textContent = 'Choose how to send the PDF.';
-    }).catch(() => {
-      help.textContent = 'The PDF could not be prepared for sharing. Try Download PDF or reopen this screen.';
-    }).finally(() => {
-      controls.forEach(control => { control.disabled = false; });
-    });
-  }
-  screen.querySelector('#email-send').onsubmit = event => {
-    event.preventDefault();
-    action(() => deliver('email', formData(event.target).email.trim()));
-  };
-  screen.querySelector('#text-send').onsubmit = event => {
-    event.preventDefault();
-    const phone = formData(event.target).phone.replace(/[^\d+]/g,'');
-    if (!/^[+]?\d{3,20}$/.test(phone)) return message(new Error('Enter a valid recipient phone number.'));
-    action(() => deliver('text', phone));
-  };
-  screen.querySelector('#share').onclick = () => action(() => deliver());
+  });
   screen.querySelector('#confirm-sent').onclick = () => action(async () => {
     if (!confirm('Confirm that you sent the document?')) return;
     await api(url + '/send', {delivery_version:doc.delivery_version});

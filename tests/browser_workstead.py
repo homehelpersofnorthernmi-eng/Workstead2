@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import tempfile
 import threading
+from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
 from PIL import Image
@@ -112,6 +113,7 @@ def exercise(page):
     page.on('pageerror', lambda error: errors.append(str(error)))
     page.on('dialog', lambda dialog: dialog.accept())
     page.add_init_script("Object.defineProperty(navigator, 'share', {value: undefined});")
+    page.add_init_script(CAPTURE_COMPOSERS)
     page.goto(address)
     expect(page.get_by_role('heading', name='Customers')).to_be_visible()
     assert page.evaluate('document.querySelector("main").getBoundingClientRect().width <= 720')
@@ -148,32 +150,60 @@ def verify_pdf(raw, *expected):
     assert b'/Subtype /Image' in raw
 
 
+CAPTURE_COMPOSERS = """
+window.composers = [];
+document.addEventListener('click', event => {
+  const destination = event.target.closest('a')?.href;
+  if (/^(sms|mailto):/.test(destination || '')) {
+    event.preventDefault();
+    window.composers.push(destination);
+  }
+}, true);
+"""
+
+
 def delivery(page, verify_native):
+    name = 'Estimate' if verify_native else 'Invoice #2'
+    if not verify_native:
+        page.get_by_label('Email address').fill('edited@example.com')
+    for control, scheme, recipient in (
+            ('Email', 'mailto', 'avery@example.com' if verify_native else 'edited@example.com'),
+            ('Text message', 'sms', '2315550101')):
+        page.get_by_role('button', name=control, exact=True).click()
+        expect(page.get_by_role('button', name='Confirm sent')).to_be_visible()
+        composer = urlsplit(page.evaluate('window.composers.at(-1)'))
+        assert composer.scheme == scheme and composer.path == recipient
+        query = parse_qs(composer.query)
+        if scheme == 'mailto':
+            assert query['subject'] == [name]
+        link = query['body'][0].rsplit(' ', 1)[-1]
+        assert urlsplit(link).path.startswith('/shared/')
+        guest = page.context.browser.new_context()
+        try:
+            pdf = guest.request.get(link)
+            assert pdf.ok and pdf.headers['content-type'] == 'application/pdf'
+            verify_pdf(pdf.body(), name, 'Gutter cleaning', '$75.00' if verify_native else '$80.00')
+        finally:
+            guest.close()
+
     if verify_native:
+        assert page.evaluate("navigator.userAgent.includes('Android')")
+        assert page.evaluate('window.pdfShares.length') == 0
         page.evaluate('window.abortShare = true')
         page.get_by_role('button', name='Share', exact=True).click()
         expect(page.get_by_text('Sharing canceled.', exact=False)).to_be_visible()
         expect(page.get_by_role('button', name='Confirm sent')).to_be_hidden()
         page.evaluate('window.abortShare = false')
-        for label in ('Email', 'Text message', 'Share'):
-            page.get_by_role('button', name=label, exact=True).click()
-            expect(page.get_by_role('button', name='Confirm sent')).to_be_visible()
-        payloads = page.evaluate('window.pdfShares')
-        assert len(payloads) == 3
-        for payload in payloads:
-            assert payload['name'] == 'Estimate.pdf'
-            assert payload['type'] == 'application/pdf'
-            verify_pdf(bytes(payload['bytes']), 'Estimate', 'Gutter cleaning', '$75.00')
+        page.get_by_role('button', name='Share', exact=True).click()
+        expect(page.get_by_role('button', name='Confirm sent')).to_be_visible()
+        payload, = page.evaluate('window.pdfShares')
+        assert payload['name'] == 'Estimate.pdf'
+        assert payload['type'] == 'application/pdf'
+        verify_pdf(bytes(payload['bytes']), 'Estimate', 'Gutter cleaning', '$75.00')
+        assert page.evaluate('window.composers.length') == 2
         page.reload()
         expect(page.get_by_role('heading', name='Send estimate')).to_be_visible()
     else:
-        page.get_by_label('Email address').fill('edited@example.com')
-        page.get_by_role('button', name='Email', exact=True).click()
-        expect(page.get_by_text('attach it to your message', exact=False)).to_contain_text('edited@example.com')
-        expect(page.get_by_role('link', name='Open email app')).to_have_attribute(
-            'href', 'mailto:edited%40example.com?subject=Invoice%20%232&body=Please%20see%20the%20attached%20invoice%20from%20Home%20Helpers%20of%20Northern%20Mi.')
-        page.get_by_role('button', name='Text message', exact=True).click()
-        assert page.get_by_role('link', name='Open messaging app').get_attribute('href').startswith('sms:2315550101?')
         page.get_by_role('button', name='Share', exact=True).click()
         expect(page.get_by_text('then attach it in the app', exact=False)).to_be_visible()
 
@@ -195,7 +225,8 @@ def main():
         try:
             with sync_playwright() as playwright:
                 browser = playwright.chromium.launch(executable_path=shutil.which('chromium'))
-                page = browser.new_page(viewport={'width':390, 'height':844}, is_mobile=True, has_touch=True)
+                page = browser.new_page(**playwright.devices['Pixel 7'])
+                page.add_init_script(CAPTURE_COMPOSERS)
                 page.add_init_script('''(() => {
                   window.pdfShares = [];
                   Object.defineProperty(navigator, 'canShare', {value: data =>
@@ -213,7 +244,7 @@ def main():
         finally:
             http.shutdown()
             http.server_close()
-    print('Chromium mobile and desktop workflow passed.')
+    print('Chromium Android emulation and desktop workflow passed.')
 
 
 if __name__ == '__main__':
