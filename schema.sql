@@ -133,3 +133,22 @@ WHEN NEW.document_id IS NOT OLD.document_id OR NEW.created_at IS NOT OLD.created
 )
 BEGIN SELECT RAISE(ABORT,'Payment correction exceeds the available balance or the payment is managed by Stripe'); END;
 COMMIT;
+
+CREATE TRIGGER IF NOT EXISTS stripe_payment_no_delete
+BEFORE DELETE ON payments
+WHEN EXISTS (SELECT 1 FROM stripe_attempts WHERE id=OLD.id AND state='paid')
+BEGIN SELECT RAISE(ABORT,'Stripe payments must be managed in Stripe'); END;
+
+CREATE TRIGGER IF NOT EXISTS stripe_paid_attempt_no_delete
+BEFORE DELETE ON stripe_attempts WHEN OLD.state='paid'
+BEGIN SELECT RAISE(ABORT,'Stripe payment references are permanent'); END;
+
+CREATE TRIGGER IF NOT EXISTS stripe_paid_attempt_immutable
+BEFORE UPDATE ON stripe_attempts
+WHEN OLD.state='paid' AND (
+    NEW.id IS NOT OLD.id OR NEW.document_id IS NOT OLD.document_id OR
+    NEW.account_id IS NOT OLD.account_id OR NEW.amount IS NOT OLD.amount OR
+    NEW.state IS NOT OLD.state OR NEW.session_id IS NOT OLD.session_id OR
+    NEW.intent_id IS NOT OLD.intent_id
+)
+BEGIN SELECT RAISE(ABORT,'Stripe payment references are permanent'); END;

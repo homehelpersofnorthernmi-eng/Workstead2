@@ -338,6 +338,12 @@ class WorksteadTests(unittest.TestCase):
                     db.execute('UPDATE documents SET data=data WHERE id=?', (invoice['id'],))
                 with self.assertRaises(sqlite3.IntegrityError):
                     db.execute('UPDATE payments SET amount=0 WHERE id=?', (payment['id'],))
+                with self.assertRaises(sqlite3.IntegrityError):
+                    db.execute('DELETE FROM payments WHERE id=?', (payment['id'],))
+                with self.assertRaises(sqlite3.IntegrityError):
+                    db.execute("UPDATE stripe_attempts SET state='closed' WHERE id=?", (payment['id'],))
+                with self.assertRaises(sqlite3.IntegrityError):
+                    db.execute('DELETE FROM stripe_attempts WHERE id=?', (payment['id'],))
 
             adjustment = {'payment_intent': 'pi_fixture'}
             refund = stripe.StripeObject.construct_from(
