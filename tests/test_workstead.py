@@ -198,6 +198,10 @@ class WorksteadTests(unittest.TestCase):
         self.assertEqual(sent['status'], 'Sent')
         self.assertFalse(sent['editable'])
         invoice = self.save(self.fill(self.draft()))
+        link = self.document(invoice, '/delivery-link', dict(delivery_version=invoice['delivery_version']))
+        guest = Client(self.address).opener
+        with guest.open(self.address + link['url']) as response:
+            delivered_pdf = response.read()
         draft = self.draft(mode='edit', document_id=invoice['id'])
         payment = dict(id=uid(), amount='25.00', method='Cash')
         invoice = self.document(invoice, '/payments', payment)
@@ -214,6 +218,8 @@ class WorksteadTests(unittest.TestCase):
         for p in invoice['payments']:
             invoice = self.document(invoice, '/payments/' + p['id'], dict(version=p['version'], amount='0', method='Other'))
         self.assertEqual(invoice['balance'], 12500)
+        with guest.open(self.address + link['url']) as response:
+            self.assertEqual(response.read(), delivered_pdf)
         self.assertFalse(invoice['editable'])
         self.assertEqual(self.client.request('/documents/' + invoice['id'] + '/send',
                                              dict(delivery_version=invoice['delivery_version']))[0], 409)

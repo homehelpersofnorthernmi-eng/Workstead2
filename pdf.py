@@ -11,6 +11,11 @@ from reportlab.platypus import Image, LongTable, Paragraph, SimpleDocTemplate, S
 from domain import money
 
 
+def format_date(value):
+    parsed = datetime.fromisoformat(value)
+    return f"{parsed:%b} {parsed.day}, {parsed.year}"
+
+
 def make_pdf(doc):
     output = BytesIO()
     builder = SimpleDocTemplate(output, pagesize=(612, 792), rightMargin=48, leftMargin=48,
@@ -32,11 +37,9 @@ def make_pdf(doc):
     label = doc['kind'].title()
     if doc['number'] is not None:
         label += f" #{doc['number']}"
-    created = datetime.fromisoformat(doc['created_at'])
-    display_date = f"{created:%b} {created.day}, {created.year}"
     story = [Table([[heading, logo]], colWidths=[350, 154],
                    style=[('VALIGN', (0, 0), (-1, -1), 'TOP'), ('ALIGN', (1, 0), (1, 0), 'RIGHT')]),
-             Spacer(1, 16), paragraph(label, 'Heading1'), paragraph(display_date)]
+             Spacer(1, 16), paragraph(label, 'Heading1'), paragraph(format_date(doc['created_at']))]
     data = doc['data']
     customer = doc['snapshot']['customer']
     story.append(paragraph(customer['name'], 'Heading3'))
@@ -53,9 +56,15 @@ def make_pdf(doc):
         ('BOTTOMPADDING', (0, 0), (-1, -1), 8), ('LINEBELOW', (0, 0), (-1, -1), .3, colors.lightgrey)]))
     totals = [['Total', money(data['total'])]]
     if doc['kind'] == 'invoice':
-        totals += [['Payments received', money(doc['received'])], ['Balance due', money(doc['balance'])]]
+        totals.append(['Payments received', money(doc['received'])])
+        totals.extend([
+            f"{payment['method']} · {format_date(payment['created_at'])}", money(payment['amount'])
+        ] for payment in doc.get('payments', ()))
+        totals.append(['Balance due', money(doc['balance'])])
     story.extend([Spacer(1, 8), Table(totals, colWidths=[144, 100], hAlign='RIGHT',
                                      style=[('ALIGN', (1, 0), (1, -1), 'RIGHT')])])
+    if doc['kind'] == 'invoice' and doc['balance'] == 0:
+        story.append(paragraph('PAID IN FULL', 'Heading3'))
     if data['notes']:
         story.extend([paragraph('Notes', 'Heading3'), paragraph(data['notes'])])
     story.extend([Spacer(1, 12), paragraph('Thank you for your business.')])

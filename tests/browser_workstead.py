@@ -77,19 +77,50 @@ def exercise(page):
     page.get_by_role('button', name='Preview invoice').click()
     page.get_by_role('button', name='Save only').click()
     expect(page.get_by_role('heading', name='Invoice #1', level=1)).to_be_visible()
+    paper = page.locator('.paper')
+    expect(paper).not_to_contain_text('Cash')
+    expect(paper).not_to_contain_text('PAID IN FULL')
     page.get_by_role('link', name='Record payment').click()
     page.get_by_label('Amount').fill('30.00')
     page.get_by_role('button', name='Save payment').click()
     expect(page.get_by_text('Partially paid')).to_be_visible()
-    pdf_response = page.request.get(page.url.replace('/documents/', '/api/documents/') + '/pdf')
-    assert pdf_response.ok
-    verify_pdf(pdf_response.body(), 'Invoice #1', 'Payments received', '$30.00', 'Balance due', '$50.00')
+    api_url = page.url.replace('/documents/', '/api/documents/')
+    invoice = page.request.get(api_url).json()
+    payment_date = page.evaluate(
+        "date => new Intl.DateTimeFormat('en-US', {dateStyle:'medium', timeZone:'UTC'}).format(new Date(date))",
+        invoice['payments'][0]['created_at'])
+    expect(paper).to_contain_text(f'Cash · {payment_date}')
+    verify_pdf(page.request.get(api_url + '/pdf').body(), 'Invoice #1', 'Payments received',
+               f'Cash · {payment_date}', '$30.00', 'Balance due', '$50.00')
+    page.get_by_role('link', name='Record payment').click()
+    page.get_by_label('Payment method').select_option('Card')
+    page.get_by_role('button', name='Save payment').click()
+    expect(paper.get_by_text('PAID IN FULL')).to_be_visible()
+    expect(paper).to_contain_text(f'Card · {payment_date}')
+    expect(page.get_by_role('link', name='Record payment')).to_have_count(0)
     expect(page.get_by_role('link', name='Send invoice')).to_have_count(0)
-    page.get_by_role('link', name='Correct payment').click()
+    expect(page.get_by_role('button', name='Edit invoice')).to_have_count(0)
+    with page.expect_download() as download:
+        page.get_by_role('link', name='Download PDF').click()
+    assert download.value.suggested_filename == 'Invoice-1.pdf'
+    verify_pdf(download.value.path().read_bytes(), 'PAID IN FULL', 'Cash ·', '$30.00', 'Card ·', '$50.00')
+    page.get_by_role('button', name='Share', exact=True).click()
+    page.wait_for_function("window.pdfShares.at(-1)?.name === 'Invoice-1.pdf'")
+    payload = page.evaluate('window.pdfShares.at(-1)')
+    verify_pdf(bytes(payload['bytes']), 'PAID IN FULL', 'Cash ·', 'Card ·')
+    expect(page.get_by_role('button', name='Confirm sent')).to_have_count(0)
+
+    page.get_by_role('link', name='Correct payment').first.click()
     page.get_by_label('Amount').fill('0')
+    page.get_by_label('Payment method').select_option('Check')
     page.get_by_role('button', name='Save payment').click()
     expect(page.get_by_role('link', name='Record payment')).to_be_visible()
+    expect(paper).not_to_contain_text('PAID IN FULL')
+    expect(paper).to_contain_text(f'Check · {payment_date}')
+    pdf = verify_pdf(page.request.get(api_url + '/pdf').body(), 'Check ·', 'Card ·', 'Balance due', '$30.00')
+    assert 'PAID IN FULL' not in pdf and 'Cash ·' not in pdf
     expect(page.get_by_role('link', name='Send invoice')).to_have_count(0)
+    expect(page.get_by_role('button', name='Edit invoice')).to_have_count(0)
     page.get_by_role('button', name='Back').click()
     expect(page.get_by_role('link', name='View invoice')).to_be_visible()
     page.get_by_role('button', name='Back').click()
@@ -148,6 +179,7 @@ def verify_pdf(raw, *expected):
         assert value in text, (value, text)
     assert 'Private note' not in text
     assert b'/Subtype /Image' in raw
+    return text
 
 
 CAPTURE_COMPOSERS = """

@@ -117,3 +117,5 @@ input[type="color"] { padding: .2rem; }
   main { width: 100% !important; padding: 0; }
   .paper { border: 0; }
 }
+
+.paper .paid-in-full { text-align: right; }

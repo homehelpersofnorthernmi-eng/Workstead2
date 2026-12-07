@@ -530,7 +530,11 @@ function paper(doc) {
     <td>${money(item.amount)}</td></tr>`).join('')}</tbody></table>
     <dl><div class="row"><dt>Total</dt><dd><strong>${money(d.total)}</strong></dd></div>
     ${doc.kind === 'invoice' ? `<div class="row"><dt>Payments received</dt><dd>${money(doc.received)}</dd></div>
+      ${(doc.payments || []).map(payment => `<div class="row">
+        <dt>${html(payment.method)} · ${date(payment.created_at)}</dt><dd>${money(payment.amount)}</dd>
+      </div>`).join('')}
       <div class="row"><dt>Balance due</dt><dd><strong>${money(doc.balance)}</strong></dd></div>` : ''}</dl>
+    ${doc.kind === 'invoice' && doc.balance === 0 ? '<p class="paid-in-full"><strong>PAID IN FULL</strong></p>' : ''}
     ${d.notes ? `<div><strong>Notes</strong><p class="preline">${html(d.notes)}</p></div>` : ''}
     <p class="thanks">Thank you for your business.</p></article>`;
 }
@@ -568,6 +572,7 @@ function documentView(doc) {
   const url = docURL(doc.id);
   const invoice = doc.kind === 'invoice';
   const sendable = !doc.sent_at && !doc.payment_ever;
+  const sharePaymentInvoice = invoice && doc.payment_ever;
   setPage(`<div class="title-row"><h1>${title(doc.kind)}${invoice ? ' #' + doc.number : ''}</h1><strong>${html(doc.status)}</strong></div>
     ${paper(doc)}${errorBox}<div class="actions">
       ${sendable ? link(url + '/send','Send ' + doc.kind,'button') : ''}
@@ -576,11 +581,14 @@ function documentView(doc) {
       ${!invoice && doc.approved_at && !doc.invoice_id ? button('Convert to invoice','id="convert"') : ''}
       ${doc.invoice_id ? link(docURL(doc.invoice_id),'View invoice','button secondary') : ''}
       ${invoice && doc.balance > 0 ? link(url + '/payment','Record payment','button') : ''}
+      ${sharePaymentInvoice ? pdfControls(doc) : ''}
     </div>
+    ${sharePaymentInvoice ? '<p id="delivery-help" class="muted" role="status"></p>' : ''}
     ${invoice && doc.payments.length ? `<section class="history stack"><h2>Payments</h2>${doc.payments.map(p =>
       `<div class="card"><div class="row"><strong>${html(p.method)}</strong><strong>${money(p.amount)}</strong></div>
       <small>${date(p.created_at)}${p.version > 1 ? ' · Corrected' : ''}</small><br>
       ${link(url + '/payment/' + p.id,'Correct payment')}</div>`).join('')}</section>` : ''}`);
+  if (sharePaymentInvoice) bindPDFShare(doc);
   const edit = screen.querySelector('#edit-document');
   if (edit) edit.onclick = () => action(() => startDraft(doc.customer_id, doc.kind, 'edit', doc.id));
   const approve = screen.querySelector('#approve');
@@ -593,6 +601,61 @@ function documentView(doc) {
   if (convert) convert.onclick = () => action(() => startDraft(doc.customer_id, 'invoice', 'convert', doc.id));
 }
 
+function documentPDFURL(doc) {
+  return '/api' + docURL(doc.id) + '/pdf?delivery_version=' + doc.delivery_version;
+}
+
+function pdfControls(doc) {
+  return `${button('Share','id="share"','')}
+    <a class="button secondary" href="${documentPDFURL(doc)}" download>Download PDF</a>`;
+}
+
+function bindPDFShare(doc, confirmation = null) {
+  const label = title(doc.kind) + (doc.number == null ? '' : ' #' + doc.number);
+  const pdfName = doc.number == null ? 'Estimate.pdf' : 'Invoice-' + doc.number + '.pdf';
+  const shareButton = screen.querySelector('#share');
+  const help = screen.querySelector('#delivery-help');
+  let shareFile;
+  if (typeof navigator.share === 'function' && typeof navigator.canShare === 'function') {
+    shareButton.disabled = true;
+    fetch(documentPDFURL(doc)).then(response => {
+      if (!response.ok || !response.headers.get('Content-Type')?.startsWith('application/pdf')) {
+        throw new Error('PDF unavailable');
+      }
+      return response.blob();
+    }).then(blob => {
+      shareFile = new File([blob], pdfName, {type:'application/pdf'});
+    }).catch(() => {
+      shareFile = null;
+    }).finally(() => {
+      shareButton.disabled = false;
+    });
+  }
+
+  function manualShare() {
+    if (confirmation) confirmation.hidden = false;
+    help.textContent = `Download ${pdfName}, then attach it in the app you want to share with.`;
+  }
+
+  shareButton.onclick = () => action(async () => {
+    if (confirmation) confirmation.hidden = true;
+    if (!shareFile || !navigator.canShare({files:[shareFile]})) {
+      manualShare();
+      return;
+    }
+    try {
+      await navigator.share({title:label, files:[shareFile]});
+      if (confirmation) confirmation.hidden = false;
+    } catch (error) {
+      if (error.name === 'AbortError') {
+        help.textContent = 'Sharing canceled. You can try again or download the PDF.';
+        return;
+      }
+      manualShare();
+    }
+  });
+}
+
 function send(doc, customer) {
   const url = docURL(doc.id);
   if (doc.sent_at || doc.payment_ever) {
@@ -600,24 +663,18 @@ function send(doc, customer) {
     return;
   }
   const label = title(doc.kind) + (doc.number == null ? '' : ' #' + doc.number);
-  const pdfURL = '/api' + url + '/pdf?delivery_version=' + doc.delivery_version;
-  const pdfName = doc.number == null ? 'Estimate.pdf' : 'Invoice-' + doc.number + '.pdf';
   setPage(`<h1>Send ${doc.kind}</h1><div class="card stack">
     <form id="email-send" class="stack">${field('Email address','email',customer.email,'type="email" required')}<button>Email</button></form>
     <form id="text-send" class="stack">${field('Phone number','phone',customer.phone,'type="tel" required')}<button>Text message</button></form>
-    ${button('Share','id="share"','')}
-    <a class="button secondary" href="${pdfURL}" download>Download PDF</a>
+    ${pdfControls(doc)}
     <p id="delivery-help" class="muted" role="status"></p>
     ${errorBox}<div id="confirmation" hidden><p>Confirm once you’ve sent the document.</p>
       ${button('Confirm sent','id="confirm-sent"')}</div></div>`);
   const confirmation = screen.querySelector('#confirmation');
   const help = screen.querySelector('#delivery-help');
-  const supportsShare = typeof navigator.share === 'function' && typeof navigator.canShare === 'function';
-  const shareButton = screen.querySelector('#share');
   const emailForm = screen.querySelector('#email-send');
   const textForm = screen.querySelector('#text-send');
   const recipientButtons = [emailForm.querySelector('button'), textForm.querySelector('button')];
-  let shareFile;
   let customerLink;
   let linkError;
 
@@ -664,42 +721,7 @@ function send(doc, customer) {
     openComposer(false, phone);
   };
 
-  if (supportsShare) {
-    shareButton.disabled = true;
-    fetch(pdfURL).then(response => {
-      if (!response.ok || !response.headers.get('Content-Type')?.startsWith('application/pdf')) {
-        throw new Error('PDF unavailable');
-      }
-      return response.blob();
-    }).then(blob => {
-      shareFile = new File([blob], pdfName, {type:'application/pdf'});
-    }).catch(() => {
-      shareFile = null;
-    }).finally(() => {
-      shareButton.disabled = false;
-    });
-  }
-  function manualShare() {
-    confirmation.hidden = false;
-    help.textContent = `Download ${pdfName}, then attach it in the app you want to share with.`;
-  }
-  shareButton.onclick = () => action(async () => {
-    confirmation.hidden = true;
-    if (!shareFile || !navigator.canShare({files:[shareFile]})) {
-      manualShare();
-      return;
-    }
-    try {
-      await navigator.share({title:label, files:[shareFile]});
-      confirmation.hidden = false;
-    } catch (error) {
-      if (error.name === 'AbortError') {
-        help.textContent = 'Sharing canceled. You can try again or download the PDF.';
-        return;
-      }
-      manualShare();
-    }
-  });
+  bindPDFShare(doc, confirmation);
   screen.querySelector('#confirm-sent').onclick = () => action(async () => {
     if (!confirm('Confirm that you sent the document?')) return;
     await api(url + '/send', {delivery_version:doc.delivery_version});
