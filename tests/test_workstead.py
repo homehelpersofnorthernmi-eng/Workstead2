@@ -1,0 +1,220 @@
+import concurrent.futures
+import http.cookiejar
+import json
+import os
+from pathlib import Path
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+import urllib.error
+import urllib.request
+from uuid import uuid4
+
+import server
+import store
+from domain import Problem, normalize_document
+
+PASSWORD = 'a test password with sufficient length'
+
+
+def uid():
+    return str(uuid4())
+
+
+class Client:
+    def __init__(self, address):
+        self.address = address
+        self.opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()),
+                                                  urllib.request.ProxyHandler({}))
+
+    def request(self, path, body=None, headers=None):
+        data = json.dumps(body).encode() if body is not None else None
+        headers = headers if headers is not None else {
+            'Content-Type': 'application/json', 'X-Workstead-Request': '1'}
+        request = urllib.request.Request(self.address + '/api' + path, data, headers)
+        try:
+            response = self.opener.open(request, timeout=12)
+        except urllib.error.HTTPError as error:
+            response = error
+        with response:
+            raw = response.read()
+            return response.status, raw if response.headers.get_content_type() == 'application/pdf' else json.loads(raw)
+
+    def login(self, email):
+        return self.request('/login', dict(email=email, password=PASSWORD))
+
+
+class WorksteadTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.addCleanup(setattr, store, 'DATA', store.DATA)
+        self.addCleanup(setattr, server, 'SECURE', server.SECURE)
+        store.DATA = Path(self.temp.name)
+        server.SECURE = False
+        self.tenant, other = uid(), uid()
+        store.provision(self.tenant, 'office@example.com', PASSWORD, True)
+        store.provision(self.tenant, 'staff@example.com', PASSWORD)
+        store.provision(other, 'other@example.com', PASSWORD, True)
+        self.http = server.ThreadingHTTPServer(('127.0.0.1', 0), server.Handler)
+        self.addCleanup(self.http.server_close)
+        threading.Thread(target=self.http.serve_forever, daemon=True).start()
+        self.addCleanup(self.http.shutdown)
+        self.address = f'http://127.0.0.1:{self.http.server_port}'
+        self.client = Client(self.address)
+        self.assertEqual(self.client.login('office@example.com')[0], 200)
+        self.customer = uid()
+        self.ok('/customers/' + self.customer,
+                dict(name='Jane Doe', phone='231-555-0123', address='12 Main Street', notes='INTERNAL CUSTOMER NOTE'))
+
+    def ok(self, path, body=None):
+        status, data = self.client.request(path, body)
+        self.assertEqual(status, 200, data)
+        return data
+
+    def draft(self, kind='invoice', mode='new', identifier=None, **fields):
+        return self.ok('/drafts', dict(id=identifier or uid(), customer_id=self.customer, kind=kind, mode=mode, **fields))
+
+    def fill(self, draft, price='50.00', description='Window cleaning'):
+        return self.ok('/drafts/' + draft['id'], dict(version=draft['version'], data=dict(
+            property='12 Main Street', notes='Thank you, Jane.', items=[
+                dict(description=description, price=price, rated=True, quantity='2.5')])))
+
+    def save(self, draft):
+        return self.ok('/drafts/' + draft['id'] + '/save', dict(version=draft['version']))
+
+    def document(self, doc, action='', body=None):
+        return self.ok('/documents/' + doc['id'] + action, body)
+
+    def test_customer_storage_and_account_isolation(self):
+        customer = self.ok('/customers/' + self.customer)['customer']
+        duplicate = self.client.request('/customers/' + uid(), dict(name=' JANE  DOE ', phone=''))
+        self.assertEqual(duplicate[0], 409)
+        self.assertTrue(duplicate[1]['duplicate'])
+        self.assertEqual(self.client.request('/customers/' + uid(), dict(name='Different',phone='+1 (231) 555-0123'))[0], 409)
+        self.ok('/customers/' + uid(), dict(name='Jane Doe', allow_duplicate=True))
+        self.ok('/customers/' + self.customer, dict(customer['data'], version=customer['version'],
+                                                    properties=['42 Second Street']))
+        staff, other, anonymous = [Client(self.address) for _ in range(3)]
+        self.assertEqual(staff.login('staff@example.com')[0], 200)
+        self.assertEqual(other.login('other@example.com')[0], 200)
+        endpoint = '/customers/' + self.customer
+        self.assertEqual(staff.request(endpoint)[1]['customer']['data']['properties'], ['42 Second Street'])
+        self.assertEqual(other.request(endpoint)[0], 404)
+        self.assertEqual(other.request('/customers')[1], [])
+        self.assertEqual(anonymous.request(endpoint)[0], 401)
+        self.assertEqual(self.client.request(endpoint, dict(name='Unsafe'), {'Content-Type':'application/json'})[0], 403)
+        with store.business_db(self.tenant) as db:
+            with self.assertRaises(sqlite3.DatabaseError):
+                db.execute("ATTACH DATABASE ':memory:' AS other")
+        env = dict(os.environ, WORKSTEAD_DATA=str(store.DATA))
+        output = subprocess.check_output([sys.executable, '-c',
+            'import store,sys; db=store.business_db(sys.argv[1]); print(store.get(db.__enter__(),"customers",sys.argv[2])["data"]["name"])',
+            self.tenant, self.customer], env=env, text=True)
+        self.assertEqual(output.strip(), 'Jane Doe')
+
+    def test_estimate_revisions_and_conversion(self):
+        original_draft = self.fill(self.draft('estimate'))
+        estimate = self.save(original_draft)
+        self.assertEqual(self.save(original_draft)['id'], estimate['id'])
+        self.assertEqual(estimate['data']['total'], 12500)
+        pdf = self.document(estimate, '/pdf')
+        self.assertTrue(pdf.startswith(b'%PDF-'))
+        self.assertNotIn(b'INTERNAL CUSTOMER NOTE', pdf)
+        self.assertIsNone(estimate['number'])
+        sent = self.document(estimate, '/send', dict(delivery_version=estimate['delivery_version']))
+        draft = self.draft(mode='edit', document_id=estimate['id'])
+        self.assertEqual(self.draft(mode='edit', document_id=estimate['id'])['id'], draft['id'])
+        self.assertEqual(self.save(draft)['sent_at'], sent['sent_at'])
+        revised = self.save(self.fill(self.draft(mode='edit', document_id=estimate['id']), '60.00'))
+        self.assertIsNone(revised['sent_at'])
+        self.assertEqual(revised['created_at'], estimate['created_at'])
+        stale = self.client.request('/documents/' + estimate['id'] + '/send', dict(delivery_version=sent['delivery_version']))
+        self.assertEqual(stale[0], 409)
+        revised = self.document(revised, '/send', dict(delivery_version=revised['delivery_version']))
+        stale_draft = self.draft(mode='edit', document_id=revised['id'])
+        approved = self.document(revised, '/approve', dict(revision=revised['revision']))
+        self.assertFalse(approved['editable'])
+        self.assertEqual(self.client.request('/drafts/' + stale_draft['id'] + '/save',
+                                             dict(version=stale_draft['version']))[0], 409)
+        conversion = self.draft(mode='convert', document_id=approved['id'])
+        self.assertEqual(conversion['id'], self.draft(mode='convert', document_id=approved['id'])['id'])
+        self.assertEqual(self.client.request('/drafts/' + conversion['id'], dict(version=1, data={}))[0], 409)
+        invoice = self.save(conversion)
+        self.assertFalse(invoice['editable'])
+        self.assertEqual(invoice['data'], approved['data'])
+        self.assertEqual(invoice['snapshot'], approved['snapshot'])
+        self.assertEqual(self.document(approved)['invoice_id'], invoice['id'])
+        self.assertEqual(self.draft(mode='convert', document_id=approved['id'])['saved_id'], invoice['id'])
+        with store.business_db(self.tenant) as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM revisions').fetchone()[0], 1)
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute('UPDATE documents SET data=data WHERE id=?', (invoice['id'],))
+
+    def test_invoice_payments_corrections_and_duplicate(self):
+        invoice = self.save(self.fill(self.draft()))
+        self.assertTrue(invoice['editable'])
+        self.assertTrue(self.document(invoice, '/pdf').startswith(b'%PDF-'))
+        self.assertIsNone(self.document(invoice)['sent_at'])
+        sent = self.document(invoice, '/send', dict(delivery_version=invoice['delivery_version']))
+        self.assertEqual(sent['status'], 'Sent')
+        self.assertFalse(sent['editable'])
+        invoice = self.save(self.fill(self.draft()))
+        draft = self.draft(mode='edit', document_id=invoice['id'])
+        payment = dict(id=uid(), amount='25.00', method='Cash')
+        invoice = self.document(invoice, '/payments', payment)
+        self.assertEqual(invoice['received'], 2500)
+        self.assertEqual(invoice['status'], 'Partially paid')
+        self.assertEqual(self.document(invoice, '/payments', payment)['received'], 2500)
+        self.assertEqual(self.client.request('/drafts/' + draft['id'] + '/save', dict(version=1))[0], 409)
+        for amount in ('100.01', '-1', '0.001', '0'):
+            status, _ = self.client.request('/documents/' + invoice['id'] + '/payments',
+                                            dict(id=uid(), amount=amount, method='Check'))
+            self.assertEqual(status, 400)
+        invoice = self.document(invoice, '/payments', dict(id=uid(), amount='100.00', method='Check'))
+        self.assertEqual(invoice['status'], 'Paid')
+        for p in invoice['payments']:
+            invoice = self.document(invoice, '/payments/' + p['id'], dict(version=p['version'], amount='0', method='Other'))
+        self.assertEqual(invoice['balance'], 12500)
+        self.assertFalse(invoice['editable'])
+        self.assertEqual(self.client.request('/documents/' + invoice['id'] + '/send',
+                                             dict(delivery_version=invoice['delivery_version']))[0], 409)
+        new_invoice = self.save(self.draft(mode='duplicate', document_id=invoice['id']))
+        self.assertEqual(new_invoice['data'], invoice['data'])
+        self.assertTrue(new_invoice['editable'])
+        self.assertEqual(new_invoice['payments'], [])
+        self.assertNotEqual(new_invoice['number'], invoice['number'])
+        with store.business_db(self.tenant) as db:
+            self.assertEqual(db.execute('SELECT sum(previous_amount) FROM corrections').fetchone()[0], 12500)
+
+    def test_draft_recovery_and_concurrent_invoice_numbering(self):
+        draft = self.fill(self.draft())
+        recovered = self.ok('/drafts/' + draft['id'])
+        self.assertEqual(draft, recovered)
+        history = self.ok('/customers/' + self.customer)['history']
+        self.assertEqual(history[0]['status'], 'Draft')
+        self.assertEqual(self.client.request('/drafts/' + draft['id'],
+                                            dict(version=1, data=draft['data']))[0], 409)
+        second = self.fill(self.draft())
+        with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+            results = list(pool.map(self.save, [draft, second, draft]))
+        self.assertEqual(results[0]['number'], results[2]['number'])
+        self.assertNotEqual(results[0]['number'], results[1]['number'])
+        third = self.draft()
+        self.ok('/drafts/' + third['id'] + '/discard', dict(version=third['version']))
+        self.assertEqual(self.client.request('/drafts/' + third['id'])[0], 404)
+
+    def test_invalid_financial_values(self):
+        for price, quantity in [('-1','1'), ('1.001','1'), ('1','0'), ('1','Infinity'), ('0','1'), ('1','-1')]:
+            with self.subTest(price=price, quantity=quantity):
+                with self.assertRaises(Problem):
+                    normalize_document(dict(items=[dict(price=price, quantity=quantity, description='Service', rated=True)]))
+        good = normalize_document(dict(items=[dict(price='0.01',quantity='1.5',description='Service',rated=True)]))
+        self.assertEqual(good['total'], 2)
+
+
+if __name__ == '__main__':
+    unittest.main()

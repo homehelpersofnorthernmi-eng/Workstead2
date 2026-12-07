@@ -1,0 +1,280 @@
+import argparse
+import base64
+import getpass
+import hmac
+import json
+import logging
+import os
+import re
+import secrets
+import sqlite3
+import threading
+import time
+import warnings
+from http.cookies import CookieError, SimpleCookie
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from io import BytesIO
+from urllib.parse import urlsplit
+from uuid import uuid4
+
+from PIL import Image
+import store
+from domain import Problem, clean
+from pdf import filename, make_pdf
+
+STATIC = store.ROOT / 'static'
+SECURE = os.getenv('WORKSTEAD_INSECURE_HTTP') != '1'
+SESSION_LENGTH = 7 * 24 * 3600
+ATTEMPTS = {}
+ATTEMPT_LOCK = threading.Lock()
+
+
+def check_rate(ip, email):
+    timestamp = time.monotonic()
+    with ATTEMPT_LOCK:
+        for key, (start, _) in list(ATTEMPTS.items()):
+            if timestamp - start >= 600:
+                ATTEMPTS.pop(key)
+        keys = [(('ip', ip), 30), (('account', email), 10)]
+        for key, limit in keys:
+            start, count = ATTEMPTS.get(key, (timestamp, 0))
+            if count >= limit:
+                raise Problem('Too many sign-in attempts. Try again in ten minutes.', 429)
+        for key, _ in keys:
+            start, count = ATTEMPTS.get(key, (timestamp, 0))
+            ATTEMPTS[key] = start, count + 1
+
+
+def update_settings(db, body):
+    data = {field: clean(body.get(field, ''), limit) for field, limit in
+            dict(name=200, phone=80, email=254, address=500, primary=7, secondary=7, logo=1500000).items()}
+    if not data['name'] or any(not re.fullmatch(r'#[a-fA-F0-9]{6}', data[k]) for k in ('primary', 'secondary')):
+        raise Problem('Enter a business name and two valid colors.')
+    current = store.settings(db)
+    if data['logo'] and data['logo'] != current['logo']:
+        match = re.fullmatch(r'data:image/(png|jpeg|webp);base64,([a-zA-Z0-9+/=]+)', data['logo'])
+        try:
+            if not match:
+                raise ValueError()
+            raw = base64.b64decode(match[2], validate=True)
+            with warnings.catch_warnings():
+                warnings.simplefilter('error', Image.DecompressionBombWarning)
+                with Image.open(BytesIO(raw)) as img:
+                    if img.width * img.height > 12000000 or img.format.lower() != match[1]:
+                        raise ValueError()
+                    img.load()
+        except (ValueError, OSError, Image.DecompressionBombWarning, Image.DecompressionBombError):
+            raise Problem('Upload an original PNG, JPEG or WebP under 1 MB and 12 megapixels.')
+    db.execute('UPDATE business SET data=? WHERE id=1', (store.encode(data),))
+    return data
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_request(self, code='-', size='-'):
+        logging.info('%s %s %s', self.command, urlsplit(self.path).path, code)
+
+    def respond(self, status, raw, content_type, extra=()):
+        self.send_response(status)
+        self.send_header('Content-Type', content_type)
+        self.send_header('Content-Length', str(len(raw)))
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('X-Content-Type-Options', 'nosniff')
+        self.send_header('Referrer-Policy', 'no-referrer')
+        self.send_header('X-Frame-Options', 'DENY')
+        self.send_header('Content-Security-Policy',
+                         "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; "
+                         "connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
+        if SECURE:
+            self.send_header('Strict-Transport-Security', 'max-age=31536000')
+        for name, value in extra:
+            self.send_header(name, value)
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def result(self, data, status=200, extra=()):
+        self.respond(status, store.encode(data).encode(), 'application/json; charset=utf-8', extra)
+
+    def json_body(self):
+        if self.headers.get_content_type() != 'application/json' or self.headers.get('X-Workstead-Request') != '1':
+            raise Problem('Invalid request origin or content type.', 403)
+        length = int(self.headers.get('Content-Length', 0))
+        if not 0 < length <= 2_000_000:
+            raise Problem('Invalid request size.', 413)
+        try:
+            data = json.loads(self.rfile.read(length))
+        except (ValueError, UnicodeError):
+            raise Problem('Invalid JSON.')
+        if not isinstance(data, dict):
+            raise Problem('Expected a JSON object.')
+        return data
+
+    def session_cookie(self):
+        try:
+            return SimpleCookie(self.headers.get('Cookie', ''))['workstead'].value
+        except (CookieError, KeyError):
+            return ''
+
+    def cookie(self, value, age):
+        return ('Set-Cookie', f'workstead={value}; Max-Age={age}; Path=/; HttpOnly; SameSite=Strict'
+                + ('; Secure' if SECURE else ''))
+
+    def login(self, body):
+        email = clean(body.get('email', ''), 254).lower()
+        password = body.get('password')
+        if not isinstance(password, str) or len(password) > 256:
+            raise Problem('Invalid email or password.', 401)
+        check_rate(self.client_address[0], email)
+        with store.auth_db() as db:
+            user = db.execute('SELECT * FROM users WHERE email=?', (email,)).fetchone()
+        candidate = store.password_hash(password, user['salt'] if user else bytes(16))
+        if not user or not hmac.compare_digest(candidate, user['password']):
+            raise Problem('Invalid email or password.', 401)
+        with ATTEMPT_LOCK:
+            ATTEMPTS.pop(('account', email), None)
+        token = secrets.token_urlsafe(32)
+        with store.auth_db(write=True) as db:
+            timestamp = int(time.time())
+            db.execute('DELETE FROM sessions WHERE expires<=? OR token=?',
+                       (timestamp, store.hash_token(self.session_cookie())))
+            db.execute('INSERT INTO sessions VALUES (?,?,?)',
+                       (store.hash_token(token), email, timestamp + SESSION_LENGTH))
+        self.result({'ok': True}, extra=[self.cookie(token, SESSION_LENGTH)])
+
+    def authenticate(self):
+        token = self.session_cookie()
+        if not token:
+            raise Problem('Sign in to continue.', 401)
+        with store.auth_db() as db:
+            user = db.execute('''SELECT users.email,users.business_id FROM sessions
+                                 JOIN users USING(email) WHERE token=? AND expires>?''',
+                              (store.hash_token(token), int(time.time()))).fetchone()
+        if not user:
+            raise Problem('Sign in to continue.', 401)
+        return user
+
+    def dispatch(self):
+        route = urlsplit(self.path).path
+        if self.command == 'GET' and not route.startswith('/api/'):
+            assets = {'/app.js': ('app.js', 'text/javascript'), '/style.css': ('style.css', 'text/css')}
+            if route in assets:
+                file, mime = assets[route]
+            elif route == '/' or re.fullmatch(r'/(?:settings|customers(?:/[a-z0-9/-]+)?|drafts/[a-z0-9/-]+|documents/[a-z0-9/-]+)', route):
+                file, mime = 'index.html', 'text/html'
+            else:
+                raise Problem('Page not found.', 404)
+            self.respond(200, (STATIC / file).read_bytes(), mime + '; charset=utf-8')
+            return
+        write = self.command == 'POST'
+        body = self.json_body() if write else {}
+        if write and route == '/api/login':
+            return self.login(body)
+        user = self.authenticate()
+        if write and route == '/api/logout':
+            with store.auth_db(write=True) as db:
+                db.execute('DELETE FROM sessions WHERE token=?', (store.hash_token(self.session_cookie()),))
+            return self.result({'ok': True}, extra=[self.cookie('', 0)])
+        with store.business_db(user['business_id'], write=write) as db:
+            data = self.api(db, route.split('/')[2:], body, write)
+        if isinstance(data, tuple):
+            raw, name = data
+            return self.respond(200, raw, 'application/pdf',
+                                [('Content-Disposition', f'attachment; filename="{name}"')])
+        self.result(data)
+
+    def api(self, db, parts, body, write):
+        match parts:
+            case ['settings']:
+                return update_settings(db, body) if write else store.settings(db)
+            case ['customers'] if not write:
+                return [store.unpack(row) for row in db.execute('SELECT * FROM customers')]
+            case ['customers', identifier]:
+                identifier = store.key(identifier)
+                if write:
+                    return store.customer_save(db, identifier, body)
+                return dict(customer=store.get(db, 'customers', identifier), history=store.history(db, identifier))
+            case ['suggestions'] if not write:
+                suggestions = {}
+                for row in db.execute('SELECT data FROM documents ORDER BY created_at DESC'):
+                    for item in json.loads(row['data'])['items']:
+                        suggestions.setdefault(item['description'].casefold(),
+                                               dict(description=item['description'], price=item['price']))
+                return list(suggestions.values())
+            case ['drafts'] if write:
+                return store.make_draft(db, body)
+            case ['drafts', identifier] if write:
+                return store.update_draft(db, store.key(identifier), body)
+            case ['drafts', identifier] if not write:
+                return store.get(db, 'drafts', identifier)
+            case ['drafts', identifier, 'preview'] if not write:
+                return store.preview(db, store.get(db, 'drafts', identifier))
+            case ['drafts', identifier, 'save'] if write:
+                return store.save_draft(db, store.key(identifier), body)
+            case ['drafts', identifier, 'discard'] if write:
+                draft = store.get(db, 'drafts', identifier)
+                if draft['version'] != body.get('version'):
+                    raise Problem('The draft changed. Reopen it to discard the current version.', 409)
+                db.execute('DELETE FROM drafts WHERE id=?', (draft['id'],))
+                return {'ok': True}
+            case ['documents', identifier] if not write:
+                return store.document(db, store.key(identifier))
+            case ['documents', identifier, 'pdf'] if not write:
+                doc = store.document(db, store.key(identifier))
+                return make_pdf(doc), filename(doc)
+            case ['documents', identifier, action] if write and action in ('approve', 'send'):
+                return store.lifecycle(db, store.key(identifier), action, body)
+            case ['documents', identifier, 'payments'] if write:
+                return store.payment_save(db, store.key(identifier), body)
+            case ['documents', identifier, 'payments', payment_id] if write:
+                return store.payment_save(db, store.key(identifier), body, store.key(payment_id))
+        raise Problem('Page not found.', 404)
+
+    def handle_request(self):
+        try:
+            self.dispatch()
+        except Problem as error:
+            self.result(dict(error=str(error), **error.details), error.status)
+        except (BrokenPipeError, ConnectionResetError):
+            return
+        except sqlite3.IntegrityError:
+            logging.exception('Database integrity check failed')
+            self.result({'error': 'The record could not be saved because it conflicts with another change.'}, 409)
+        except Exception:
+            logging.exception('Request failed')
+            self.result({'error': 'Workstead could not finish the request. Try again.'}, 503)
+
+    do_GET = do_POST = handle_request
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--host', default='127.0.0.1')
+    parser.add_argument('--port', type=int, default=3000)
+    commands = parser.add_subparsers(dest='command')
+    commands.add_parser('create-business').add_argument('email')
+    add = commands.add_parser('add-user')
+    add.add_argument('business_id')
+    add.add_argument('email')
+    args = parser.parse_args()
+    os.umask(0o077)
+    if args.command:
+        password = getpass.getpass('Password: ')
+        if password != getpass.getpass('Confirm password: '):
+            raise SystemExit('Passwords differ.')
+        identifier = str(uuid4()) if args.command == 'create-business' else store.key(args.business_id)
+        try:
+            store.provision(identifier, args.email, password, args.command == 'create-business')
+        except Problem as error:
+            raise SystemExit(str(error))
+        print(f'Business ID: {identifier}')
+    else:
+        logging.basicConfig(level=logging.INFO)
+        with store.auth_db(write=True, initialize=True) as db:
+            businesses = [row[0] for row in db.execute('SELECT DISTINCT business_id FROM users')]
+        for identifier in businesses:
+            with store.business_db(identifier, write=True, initialize=True):
+                pass
+        ThreadingHTTPServer((args.host, args.port), Handler).serve_forever()
+
+
+if __name__ == '__main__':
+    main()
